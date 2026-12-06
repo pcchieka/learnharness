@@ -6,7 +6,10 @@ import { PaperclipIcon } from "lucide-react";
 import { directoryReferencePath, quoteFilePath } from "@/src/core";
 import { Hint } from "@/components/ui/hint";
 import { INSERT_FILE_PATHS_EVENT } from "@/components/path-input";
-import { BROWSER_NOTICE } from "@/components/file-path-drop-zone";
+import {
+	UPLOAD_TOO_LARGE_NOTICE, UploadTooLargeError, attachmentUploadInProgress, itemsFromFileList, uploadAttachments,
+	uploadNotice, uploadProgressNotice, useAttachmentUploading, type UploadItem,
+} from "@/components/browser-attachments";
 import { InteractionLayerOwner, useInteractionLayer, useInteractionLayers, useOptionalInteractionLayers } from "./interaction-layers";
 import { INTERACTION_LAYER_Z_BASE } from "./host-dialog";
 import { isInteractionScopeEligible } from "./plugin-input-focus";
@@ -76,15 +79,18 @@ function AttachmentPopup({ anchorRef, rootRef, open, close, children }: {
  * The attach button (issue #285): the picker's twin of a file drop — files
  * stay where they are and only their quoted paths enter the draft, at the
  * caret of `editorRef` (a PathInput root). Any file type; the agent reads
- * what it can. Desktop only: a browser File has no local path, so there the
- * button explains instead (the drop zone's notice). The separate native
- * folder choice returns the directory itself, including an empty directory.
- * aria-disabled, not disabled, so the tooltip still shows.
+ * what it can. Desktop inserts local paths; a browser File has no local
+ * path, so there picks are uploaded and the saved server paths inserted. The
+ * separate native folder choice returns the directory itself, including an
+ * empty directory. aria-disabled (only while uploading), not disabled, so
+ * the tooltip still shows.
  */
 export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HTMLDivElement | null> }) {
 	const controller = useOptionalInteractionLayers();
 	const pickerRef = useRef<HTMLInputElement>(null);
+	const folderPickerRef = useRef<HTMLInputElement>(null);
 	const desktop = useDesktopPaths();
+	const uploading = useAttachmentUploading();
 	const buttonRef = useRef<HTMLButtonElement>(null);
 	const popupRef = useRef<HTMLDivElement>(null);
 	const choosingFolder = useRef(false);
@@ -130,7 +136,7 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 		const choose = window.lh?.chooseAttachmentFolder;
 		setOpen(false);
 		setNotice("");
-		if (!choose) { setNotice(BROWSER_NOTICE); return; }
+		if (!choose) { setNotice("Could not choose a folder. Try again."); return; }
 		choosingFolder.current = true;
 		try {
 			const chosen = await choose();
@@ -139,6 +145,25 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 			if (editor?.isConnected && editor === editorRef.current) editor.dispatchEvent(new CustomEvent(INSERT_FILE_PATHS_EVENT, { detail: [path] }));
 		} catch { setNotice("Could not choose a folder. Try again."); }
 		finally { choosingFolder.current = false; }
+	};
+	const upload = async (items: UploadItem[], emptyNotice: string) => {
+		if (attachmentUploadInProgress()) return;
+		if (items.length === 0) { if (emptyNotice) setNotice(emptyNotice); return; }
+		const editor = editorRef.current;
+		setNotice(uploadProgressNotice(1, items.length));
+		try {
+			const outcome = await uploadAttachments(items, { onProgress: (current, total) => setNotice(uploadProgressNotice(current, total)) });
+			const notices: string[] = [];
+			if (outcome.paths.length > 0) {
+				if (editor?.isConnected && editor === editorRef.current) editor.dispatchEvent(new CustomEvent(INSERT_FILE_PATHS_EVENT, { detail: outcome.paths }));
+				else notices.push("Upload finished, but the draft it was for is closed.");
+			}
+			const final = uploadNotice(outcome);
+			if (final) notices.push(final);
+			setNotice(notices.join(" "));
+		} catch (error) {
+			setNotice(error instanceof UploadTooLargeError ? UPLOAD_TOO_LARGE_NOTICE : "The upload failed. Try again.");
+		}
 	};
 	return (
 		<div className="relative shrink-0"
@@ -150,22 +175,41 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 				hidden
 				data-testid="attach-files-input"
 				onChange={(e) => {
+					if (!window.lh?.getPathForFile) {
+						const files = Array.from(e.currentTarget.files ?? []);
+						e.currentTarget.value = "";
+						void upload(itemsFromFileList(files, false), "");
+						return;
+					}
 					const resolve = window.lh?.getPathForFile;
 					const { paths } = resolve ? pathsForFiles(Array.from(e.currentTarget.files ?? []), resolve) : { paths: [] };
 					if (paths.length > 0) editorRef.current?.dispatchEvent(new CustomEvent(INSERT_FILE_PATHS_EVENT, { detail: paths }));
 					e.currentTarget.value = ""; // allow re-picking the same file
 				}}
 			/>
-			<Hint label={desktop ? "Attach files or a folder" : BROWSER_NOTICE}>
+			{!desktop && <input
+				ref={folderPickerRef}
+				type="file"
+				multiple
+				hidden
+				data-testid="attach-folder-input"
+				{...({ webkitdirectory: "" } as Record<string, string>)}
+				onChange={(e) => {
+					const files = Array.from(e.currentTarget.files ?? []);
+					e.currentTarget.value = "";
+					void upload(itemsFromFileList(files, true), "That folder is empty.");
+				}}
+			/>}
+			<Hint label={desktop ? "Attach files or a folder" : "Upload files or a folder"}>
 				<button
 					ref={buttonRef}
 					type="button"
 					aria-label="Attach files"
-					aria-disabled={!desktop}
+					aria-disabled={uploading}
 					aria-haspopup="menu"
 					aria-expanded={open}
 					data-testid="attach-files"
-					onClick={() => { if (desktop) { setNotice(""); setOpen(!open); } }}
+					onClick={() => { if (!uploading) { setNotice(""); setOpen(!open); } }}
 					className="flex size-10 shrink-0 items-center justify-center rounded-[10px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground aria-disabled:cursor-default aria-disabled:opacity-40 aria-disabled:hover:bg-transparent aria-disabled:hover:text-muted-foreground"
 				>
 					<PaperclipIcon className="size-4" />
@@ -184,9 +228,9 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 				}}>
 				{open ? <>
 					<button type="button" role="menuitem" className="block w-full rounded px-2 py-1 text-left text-xs hover:bg-accent"
-						onClick={() => { setOpen(false); pickerRef.current?.click(); }}>Files</button>
+						onClick={() => { setOpen(false); if (!uploading) pickerRef.current?.click(); }}>Files</button>
 					<button type="button" role="menuitem" className="block w-full rounded px-2 py-1 text-left text-xs hover:bg-accent"
-						onClick={() => { void chooseFolder(); }}>Folder</button>
+						onClick={() => { if (desktop) void chooseFolder(); else { setOpen(false); if (!uploading) folderPickerRef.current?.click(); } }}>Folder</button>
 				</> : notice}
 			</div></AttachmentPopup>}
 		</div>

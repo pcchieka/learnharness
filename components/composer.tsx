@@ -5,6 +5,7 @@ import { ArrowRightIcon, CornerDownLeftIcon, SquareIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { PathInput } from "@/components/path-input";
 import { AttachFilesButton } from "@/components/attach-files-button";
+import { useAttachmentUploading } from "@/components/browser-attachments";
 import { useOptionalInteractionLayers } from "./interaction-layers";
 import { isInteractionScopeEligible } from "./plugin-input-focus";
 
@@ -29,13 +30,16 @@ export function enterAction(state: {
 	/** The between-problems pause is live: practice session, nothing
 	 *  active, no turn/compaction in flight (the caller's fold). */
 	nextProblem?: boolean;
+	/** A browser upload is in flight: the draft isn't complete yet, so a
+	 *  send waits (stop is never blocked). */
+	uploading?: boolean;
 }): "stop" | "send" | "next" | "none" {
 	// Composer steering (owner arc 2026-10-03): while a turn runs, typed
 	// text makes Enter a STEER (the queue-and-redirect send); Enter with
 	// an empty composer stays the stop shortcut. The button itself keeps
 	// the square — Stop stays one click away at all times.
-	if (state.busy) return state.canSend ? "send" : "stop";
-	if (state.canSend) return "send";
+	if (state.busy) return state.canSend ? (state.uploading ? "none" : "send") : "stop";
+	if (state.canSend) return state.uploading ? "none" : "send";
 	if (state.nextProblem) return "next";
 	return "none";
 }
@@ -149,8 +153,9 @@ export function Composer({
 	fileInsertion?: boolean;
 }) {
 	const controller = useOptionalInteractionLayers();
+	const uploading = useAttachmentUploading();
 	const act = () => {
-		const action = enterAction({ busy, canSend, nextProblem });
+		const action = enterAction({ busy, canSend, nextProblem, uploading });
 		if (action === "stop") onStop();
 		else if (action === "send") onSend();
 		else if (action === "next") onNext?.();
@@ -226,7 +231,7 @@ export function Composer({
 					<button
 						type="submit"
 						aria-label={busy && !canSend ? "Stop" : "Send"}
-						disabled={!busy && !canSend}
+						disabled={(!busy && !canSend) || (canSend && uploading)}
 						className={cn(
 							"flex size-10 shrink-0 items-center justify-center rounded-[10px] transition-colors",
 							busy && !canSend

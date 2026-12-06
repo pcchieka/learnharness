@@ -61,6 +61,20 @@ test("uploads loose files sequentially and returns their paths", async () => {
 	assert.equal(uploadNotice(outcome), "");
 });
 
+test("uploads work when crypto.randomUUID is unavailable", async () => {
+	const original = Object.getOwnPropertyDescriptor(globalThis.crypto, "randomUUID") ?? Object.getOwnPropertyDescriptor(Object.getPrototypeOf(globalThis.crypto), "randomUUID");
+	Object.defineProperty(globalThis.crypto, "randomUUID", { value: undefined, configurable: true });
+	try {
+		const { fetchImpl, urls } = fakeFetch();
+		const outcome = await uploadAttachments([{ kind: "file", file: file("a.pdf"), relativePath: "a.pdf" }], { fetchImpl });
+		assert.deepEqual(outcome.failed, []);
+		assert.match(urls[0]!.searchParams.get("batch") ?? "", /^[A-Za-z0-9-]{8,64}$/);
+	} finally {
+		delete (globalThis.crypto as { randomUUID?: unknown }).randomUUID;
+		if (original) Object.defineProperty(Object.getPrototypeOf(globalThis.crypto), "randomUUID", original);
+	}
+});
+
 test("a folder becomes one directory reference even when one file fails", async () => {
 	const { fetchImpl, urls } = fakeFetch({ fail: ["Lecture/b.png"] });
 	const items: UploadItem[] = [

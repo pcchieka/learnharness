@@ -71,6 +71,12 @@ async function uploadOne(item: UploadItem, batch: string, fetchImpl: typeof fetc
 	}
 }
 
+// crypto.randomUUID is secure-context only; the app is often served over plain HTTP.
+function newBatchId(): string {
+	const bytes = crypto.getRandomValues(new Uint8Array(16));
+	return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 export async function uploadAttachments(
 	items: UploadItem[],
 	options: { onProgress?: (current: number, total: number) => void; fetchImpl?: typeof fetch } = {},
@@ -80,7 +86,7 @@ export async function uploadAttachments(
 	if (bytes > MAX_ATTACHMENT_BATCH_BYTES) throw new UploadTooLargeError();
 
 	const fetchImpl = options.fetchImpl ?? fetch;
-	const batch = crypto.randomUUID();
+	const batch = newBatchId();
 	const failed: string[] = [];
 	// Keyed by top-level segment, in order of first appearance.
 	const tops = new Map<string, { loose: string | null; root: string | null; nested: boolean }>();

@@ -7,9 +7,10 @@
  *   window.lh.platform — read-only OS identity for native window-control
  *   gutters (darwin: left traffic lights; win32/linux: right overlay).
  *
- *   window.lh.expandWindow() — widen the window to the sidebar auto-close
- *   threshold (928px) when the sidebar is opened below it. The main
- *   process clamps: no-op if the window is already wide enough.
+ *   window.lh.expandWindow(width) — widen the window to the sidebar auto-
+ *   close threshold (640 + the user's sidebar width; 928px at the default
+ *   288) when the sidebar is opened below it. The main process clamps the
+ *   number (electron/sidebar-width.cjs) and no-ops if already wide enough.
  *
  *   window.lh.onZoom(cb) / window.lh.getZoom() — the zoom truth (owner
  *   round 7, 2026-10-05): every ⌘±/⌘0 change arrives as "lh:zoom" with
@@ -84,7 +85,7 @@ contextBridge.exposeInMainWorld("lh", {
 			return () => ipcRenderer.removeListener("lh:subscriptions:changed", listener);
 		},
 	},
-	expandWindow: () => ipcRenderer.send("lh:expand-window"),
+	expandWindow: (width) => ipcRenderer.send("lh:expand-window", width),
 	setAppearance: (a) => ipcRenderer.send("lh:appearance", a),
 	onZoom: (cb) => {
 		const listener = (_event, factor) => cb(factor);

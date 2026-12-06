@@ -17,6 +17,16 @@ import { Hint } from "@/components/ui/hint";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import {
+	clampSidebarWidth,
+	parseStoredSidebarWidth,
+	SIDEBAR_DEFAULT_WIDTH,
+	SIDEBAR_KEY_STEP,
+	SIDEBAR_MIN_WIDTH,
+	SIDEBAR_WIDTH_KEY,
+	sidebarAutoCloseWidth,
+	sidebarMaxWidth,
+} from "@/lib/sidebar-width";
 import { buildSessionTree, flattenSessionTree, folderDeletionScope, placementOf, type FolderDeletionScope, type SessionTreeNode } from "@/src/core";
 import { useSourceDirectory } from "@/components/source-directory";
 import { NewFolderRow, SidebarFolderRow, SidebarFolderRule, SIDEBAR_COMPACT_ROW, sidebarNameFont, sidebarRail, sidebarRowBox, useOpenFolders, useSidebarDrop } from "@/components/sidebar-folders";
@@ -44,9 +54,11 @@ import { StartupMessage, type StartupMessageOffer } from "@/components/startup-m
 const STORAGE_KEY = "lh:sidebar-open";
 
 /*
- * Narrow-window behavior (owner, 2026-09-17): below SIDEBAR_AUTOCLOSE the
+ * Narrow-window behavior (owner, 2026-09-17): below the auto-close width the
  * sidebar would squeeze the page below the 640px window floor (the two
- * numbers compose: 640 + 288 sidebar = 928), so it auto-closes — and
+ * numbers compose: 640 + sidebar width — 928 at the default 288; the
+ * width is user-resizable since 2026-12-06, lib/sidebar-width.ts), so it
+ * auto-closes — and
  * auto-RESTORES when the window widens again (owner choice: the sidebar
  * pops back, not a manual re-open). The whole behavior is one expression:
  * rendered = pref && !narrow, where pref is the persisted user choice.
@@ -57,12 +69,11 @@ const STORAGE_KEY = "lh:sidebar-open";
  * appears. In the plain browser there is no window to widen and no
  * suppression — a narrow tab opens the sidebar if the user says so.
  *
- * Mirrors SIDEBAR_AUTOCLOSE in electron/main.cjs — keep in sync.
+ * The Electron side clamps the requested width in electron/sidebar-width.cjs.
  */
 import type { ChatGPTControlBridge, NativeSubscriptionControlBridge } from "@/src/core";
 import type { UpdateState } from "@/components/settings/update-settings.tsx";
 import { FilePathDropZone } from "@/components/file-path-drop-zone";
-const SIDEBAR_AUTOCLOSE = 928;
 
 // Module scope, guarded for SSR (the server has no navigator).
 const IS_ELECTRON = typeof navigator !== "undefined" && navigator.userAgent.includes("Electron");
@@ -84,7 +95,8 @@ declare global {
 			openSubscriptionBrowser?: (action: string) => Promise<void>;
 			chatgpt?: ChatGPTControlBridge;
 			subscriptions?: NativeSubscriptionControlBridge;
-			expandWindow: () => void;
+			/** Widen the window to `width` (640 + sidebar width; main clamps). */
+			expandWindow: (width?: number) => void;
 			/** Native chrome follows the active theme (theme wave): main sets
 			 *  themeSource and repaints the window background / overlay. */
 			setAppearance?: (a: { mode: ThemeMode; background: string }) => void;
@@ -104,9 +116,23 @@ declare global {
 	}
 }
 
-const SidebarContext = createContext<{ open: boolean; toggle: () => void }>({
+type SidebarContextValue = {
+	open: boolean;
+	toggle: () => void;
+	/** The user's sidebar width in px (resizable, persisted). */
+	width: number;
+	/** Store + persist a width; callers clamp (clampSidebarWidth). */
+	setWidth: (w: number) => void;
+	/** True while the edge is being dragged: open/close motion pauses. */
+	setDragging: (d: boolean) => void;
+};
+
+const SidebarContext = createContext<SidebarContextValue>({
 	open: false,
 	toggle: () => {},
+	width: SIDEBAR_DEFAULT_WIDTH,
+	setWidth: () => {},
+	setDragging: () => {},
 });
 
 export function useSidebar() {
@@ -128,6 +154,14 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 	const [open, setOpen] = useState(false);
 	const [narrow, setNarrow] = useState(false);
 	const [mounted, setMounted] = useState(false);
+	// Default width on the server and first client render; the stored
+	// width is applied after mount (same hydration rule as `open`).
+	const [width, setWidthState] = useState(SIDEBAR_DEFAULT_WIDTH);
+	const [dragging, setDragging] = useState(false);
+	const setWidth = useCallback((w: number) => {
+		setWidthState(w);
+		localStorage.setItem(SIDEBAR_WIDTH_KEY, String(w));
+	}, []);
 
 	useEffect(() => {
 		// Electron shell detection (merged chrome, 2026-09-17): keys the
@@ -153,21 +187,22 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 		const stored = localStorage.getItem(STORAGE_KEY);
 		// Default: open (first run introduces the sidebar).
 		setOpen(stored === null ? true : stored === "1");
+		setWidthState(parseStoredSidebarWidth(localStorage.getItem(SIDEBAR_WIDTH_KEY)));
 		setMounted(true);
 		return () => off?.();
 	}, []);
 
-	// Narrow-window auto-close/auto-restore (see SIDEBAR_AUTOCLOSE note):
+	// Narrow-window auto-close/auto-restore (see the narrow-window note above):
 	// fires only on actual resizes — a boolean compare, no layout work.
 	// Both this and the mount effect land before the first paint, so a
 	// narrow window never flashes the open sidebar on load.
 	useEffect(() => {
 		if (!IS_ELECTRON) return; // plain-browser tabs open freely
-		const onResize = () => setNarrow(window.innerWidth < SIDEBAR_AUTOCLOSE);
+		const onResize = () => setNarrow(window.innerWidth < sidebarAutoCloseWidth(width));
 		onResize();
 		window.addEventListener("resize", onResize);
 		return () => window.removeEventListener("resize", onResize);
-	}, []);
+	}, [width]);
 
 	const toggle = useCallback(() => {
 		// Opening while narrow (auto-closed, or the user's own closed-at-
@@ -178,14 +213,14 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 		if (narrow && !open) {
 			localStorage.setItem(STORAGE_KEY, "0");
 			setOpen(true);
-			window.lh?.expandWindow();
+			window.lh?.expandWindow(sidebarAutoCloseWidth(width));
 			return;
 		}
 		setOpen((v) => {
 			localStorage.setItem(STORAGE_KEY, v ? "0" : "1");
 			return !v;
 		});
-	}, [narrow, open]);
+	}, [narrow, open, width]);
 
 	// ⌘B: the global shortcut dispatches kbdEventForAction("toggle-sidebar")
 	// and the context answers on exactly that name — the shared spelling
@@ -201,10 +236,104 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 	}, [toggle]);
 
 	return (
-		<SidebarContext.Provider value={{ open: open && !narrow, toggle }}>
-			{/* transitions gated on mount: no slide-in flash on page load */}
-			<div className={cn("flex h-dvh", mounted && "[&_.sidebar-motion]:transition-[width,margin,opacity]")}>{children}</div>
+		<SidebarContext.Provider value={{ open: open && !narrow, toggle, width, setWidth, setDragging }}>
+			{/* transitions gated on mount: no slide-in flash on page load.
+			    Paused while the edge is dragged so the column tracks the
+			    cursor with no lag; select-none keeps the drag from
+			    highlighting page text. */}
+			<div
+				className={cn(
+					"flex h-dvh",
+					mounted && !dragging && "[&_.sidebar-motion]:transition-[width,margin,opacity]",
+					dragging && "cursor-col-resize select-none",
+				)}
+			>
+				{children}
+			</div>
 		</SidebarContext.Provider>
+	);
+}
+
+/**
+ * The sidebar's resize edge (owner, 2026-12-06): drag to any width — at
+ * least 226px, and the page keeps at least 640px while dragging —
+ * double-click resets to 288px, ←/→ step 16px when focused. Content
+ * follows the width (titles stay one line; the ellipsis moves out).
+ * Pointer capture keeps the drag alive outside the strip; losing it
+ * (release outside the window, OS interruption) ends the drag.
+ */
+export function SidebarResizeHandle({
+	width,
+	onWidthChange,
+	onDragChange,
+}: {
+	width: number;
+	onWidthChange: (w: number) => void;
+	onDragChange: (dragging: boolean) => void;
+}) {
+	const drag = useRef<{ startX: number; startWidth: number } | null>(null);
+	const [active, setActive] = useState(false);
+	// aria-valuemax depends on the window: client-only, so SSR and the
+	// first client render agree.
+	const [maxWidth, setMaxWidth] = useState<number | undefined>(undefined);
+	useEffect(() => {
+		const measure = () => setMaxWidth(sidebarMaxWidth(window.innerWidth));
+		measure();
+		window.addEventListener("resize", measure);
+		return () => window.removeEventListener("resize", measure);
+	}, []);
+	const end = () => {
+		if (!drag.current) return;
+		drag.current = null;
+		setActive(false);
+		onDragChange(false);
+	};
+	return (
+		<div
+			role="separator"
+			aria-orientation="vertical"
+			aria-label="Resize sidebar"
+			aria-valuenow={width}
+			aria-valuemin={SIDEBAR_MIN_WIDTH}
+			aria-valuemax={maxWidth}
+			tabIndex={0}
+			title="Drag to resize · double-click to reset"
+			data-testid="sidebar-resize-handle"
+			className="group lh-no-drag absolute inset-y-0 right-0 z-10 flex w-2 cursor-col-resize justify-end outline-none"
+			onPointerDown={(e) => {
+				if (e.button !== 0) return;
+				e.preventDefault();
+				e.currentTarget.setPointerCapture(e.pointerId);
+				drag.current = { startX: e.clientX, startWidth: width };
+				setActive(true);
+				onDragChange(true);
+			}}
+			onPointerMove={(e) => {
+				const d = drag.current;
+				if (!d) return;
+				onWidthChange(clampSidebarWidth(d.startWidth + (e.clientX - d.startX), window.innerWidth));
+			}}
+			onPointerUp={end}
+			onPointerCancel={end}
+			onLostPointerCapture={end}
+			onDoubleClick={() => onWidthChange(SIDEBAR_DEFAULT_WIDTH)}
+			onKeyDown={(e) => {
+				if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+				e.preventDefault();
+				const step = e.key === "ArrowRight" ? SIDEBAR_KEY_STEP : -SIDEBAR_KEY_STEP;
+				onWidthChange(clampSidebarWidth(width + step, window.innerWidth));
+			}}
+		>
+			{/* Sits over the column's own border-r: invisible at rest, the ring
+			    color on hover / keyboard focus / drag. */}
+			<span
+				aria-hidden="true"
+				className={cn(
+					"h-full w-px transition-colors group-hover:bg-ring group-focus-visible:bg-ring",
+					active && "bg-ring",
+				)}
+			/>
+		</div>
 	);
 }
 
@@ -421,7 +550,7 @@ const KIND_FILTER_KEY = "lh:session-kind-filter";
 function SessionsSidebar() {
 	const { appearance: { compactSessionList } } = useAppearance();
 	const interactions = useInteractionLayers();
-	const { open, toggle } = useSidebar();
+	const { open, toggle, width, setWidth, setDragging } = useSidebar();
 	const [chats, setChats] = useState<ChatListItem[] | null>(null);
 	const [query, setQuery] = useState("");
 	const [kindFilter, setKindFilter] = useState<SessionKindFilter>("all");
@@ -825,10 +954,14 @@ function SessionsSidebar() {
 
 	return (
 		<aside
-			className={cn("sidebar-motion shrink-0 overflow-hidden duration-200", open ? "w-72" : "w-0")}
+			className="sidebar-motion shrink-0 overflow-hidden duration-200"
+			style={{ width: open ? width : 0 }}
 			aria-hidden={!open}
 		>
-			<div className="flex h-full w-72 flex-col border-r bg-background">
+			{/* The column is the user's width (resizable, 2026-12-06) — the
+			    aside clips it to 0 while closed, so the slide still works. */}
+			<div className="relative flex h-full flex-col border-r bg-background" style={{ width }}>
+				{open && <SidebarResizeHandle width={width} onWidthChange={setWidth} onDragChange={setDragging} />}
 				{/* LH wordmark — the owner's header; close toggle sits at the edge.
 				    Merged chrome (2026-09-17): in Electron this band is the
 				    window's drag surface and starts after the traffic lights

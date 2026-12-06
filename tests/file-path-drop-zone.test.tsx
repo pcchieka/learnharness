@@ -8,6 +8,7 @@ import { useDictationTarget } from "../components/dictation.tsx";
 import { PathInput } from "../components/path-input.tsx";
 import { readPathInput, restorePathSelection } from "../components/path-input-dom.ts";
 import { quoteFilePath } from "../src/core/file-paths.ts";
+import { attachmentUploadInProgress } from "../components/browser-attachments.ts";
 
 let cleanup: (() => Promise<void>) | undefined;
 afterEach(async () => { await cleanup?.(); cleanup = undefined; });
@@ -35,6 +36,8 @@ async function fixture({ desktop = true, claimed = true, onContentRoot, fetchStu
 	const backingPaths = new Map<File, string | Error>();
 	const appends: string[] = [];
 	const append = (text: string) => { appends.push(text); };
+	const rebound: string[] = [];
+	let currentAppend = append;
 	let byteReads = 0;
 	let uploads = 0;
 	let submits = 0;
@@ -60,9 +63,14 @@ async function fixture({ desktop = true, claimed = true, onContentRoot, fetchStu
 	Object.defineProperty(win, "lh", { configurable: true, value: bridge });
 	const { createRoot } = await import("react-dom/client");
 	const root = createRoot(doc.getElementById("root")!);
+	let claimantMounted = true;
+	function Claimant() {
+		useDictationTarget(currentAppend, claim);
+		return null;
+	}
 	function Harness() {
-		useDictationTarget(append, claim);
 		return <>
+			{claimantMounted && <Claimant />}
 			<aside data-testid="sidebar">Sidebar</aside>
 			<FilePathDropZone onContentRoot={onContentRoot}>
 				<form onSubmit={(event) => { event.preventDefault(); submits++; }}>
@@ -124,6 +132,10 @@ async function fixture({ desktop = true, claimed = true, onContentRoot, fetchStu
 		get value() { return value; },
 		async settle() { await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); }); },
 		async unclaim() { claim = false; await act(async () => { draw(); }); },
+		async unmountClaimant() { claimantMounted = false; await act(async () => { draw(); }); },
+		/** Same claim, new callback identity (an inline arrow re-registering on render). */
+		async rebind() { currentAppend = (text: string) => { rebound.push(text); }; await act(async () => { draw(); }); },
+		rebound,
 		get status() { return doc.querySelector('[role="status"]')?.textContent ?? ""; },
 		focusEditor(offset: number) {
 			editor.focus();
@@ -233,6 +245,73 @@ test("browser drop whose target chat closed before finishing shows the closed-dr
 	await f.settle();
 	assert.deepEqual(f.appends, []);
 	assert.match(f.status, /Upload finished, but the draft it was for is closed\./);
+});
+
+test("browser drop whose claim re-registers mid-upload inserts through the current callback", async () => {
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => { release = resolve; });
+	const f = await fixture({ desktop: false, fetchStub: async (url) => { await gate; return saved(url); } });
+	await f.event("drop", f.entryTransfer([f.entryFile("a.pdf", f.file("a.pdf"))]));
+	await f.settle();
+	await f.rebind();
+	release();
+	await f.settle();
+	assert.deepEqual(f.appends, []);
+	assert.deepEqual(f.rebound, [quoteFilePath("/data/uploads/d/a.pdf")]);
+	assert.equal(f.status, "");
+});
+
+test("browser drop whose claimant unmounted mid-upload reports the draft closed", async () => {
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => { release = resolve; });
+	const f = await fixture({ desktop: false, fetchStub: async (url) => { await gate; return saved(url); } });
+	await f.event("drop", f.entryTransfer([f.entryFile("a.pdf", f.file("a.pdf"))]));
+	await f.settle();
+	await f.unmountClaimant();
+	release();
+	await f.settle();
+	assert.deepEqual(f.appends, []);
+	assert.match(f.status, /Upload finished, but the draft it was for is closed\./);
+});
+
+test("browser drop holds the send lock and says so while a dropped folder is still being read", async () => {
+	let open!: () => void;
+	const scanned = new Promise<void>((resolve) => { open = resolve; });
+	const f = await fixture({ desktop: false, fetchStub: async (url) => saved(url) });
+	const child = f.entryFile("a.pdf", f.file("a.pdf"), "/course");
+	let reads = 0;
+	const slow = { isFile: false, isDirectory: true, name: "course", fullPath: "/course", createReader: () => ({
+		readEntries(ok: (e: unknown[]) => void) { const batch = reads++ === 0 ? [child] : []; void scanned.then(() => ok(batch)); },
+	}) };
+	await f.event("drop", f.entryTransfer([slow]));
+	await f.settle();
+	assert.equal(attachmentUploadInProgress(), true, "Send stays locked during the folder scan");
+	assert.equal(f.status, "Preparing upload…");
+	await f.event("drop", f.entryTransfer([f.entryFile("b.pdf", f.file("b.pdf"))]));
+	assert.equal(f.status, "Wait for the current upload to finish.");
+	open();
+	await f.settle();
+	assert.equal(attachmentUploadInProgress(), false);
+	assert.deepEqual(f.appends, ["`/data/uploads/d/course/`"]);
+});
+
+test("browser drop whose entries can't be read synchronously shows the failure notice, not an unhandled rejection", async () => {
+	const rejections: unknown[] = [];
+	const onRejection = (reason: unknown) => { rejections.push(reason); };
+	process.on("unhandledRejection", onRejection);
+	try {
+		const f = await fixture({ desktop: false, fetchStub: async (url) => saved(url) });
+		const transfer = f.entryTransfer([]);
+		transfer.items = [{ kind: "file", getAsFile: () => null, webkitGetAsEntry: () => { throw new Error("entry gone"); } }] as unknown as typeof transfer.items;
+		await f.event("drop", transfer);
+		await f.settle();
+		assert.equal(f.status, "The upload failed. Try again.");
+		assert.equal(attachmentUploadInProgress(), false);
+		assert.deepEqual(f.appends, []);
+		assert.deepEqual(rejections, []);
+	} finally {
+		process.off("unhandledRejection", onRejection);
+	}
 });
 
 test("browser drop with no chat open uploads nothing", async () => {

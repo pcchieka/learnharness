@@ -6,8 +6,8 @@ import { directoryReferencePath, quoteFilePath } from "@/src/core";
 import { appendToPrimaryInput, capturePrimaryInput } from "@/components/dictation";
 import { INSERT_FILE_PATHS_EVENT } from "@/components/path-input";
 import {
-	UPLOAD_TOO_LARGE_NOTICE, UploadTooLargeError, attachmentUploadInProgress, entriesFromDataTransfer, itemsFromEntries,
-	uploadAttachments, uploadNotice, uploadProgressNotice,
+	UPLOAD_TOO_LARGE_NOTICE, UploadTooLargeError, attachmentUploadInProgress, beginAttachmentUpload, entriesFromDataTransfer,
+	itemsFromEntries, uploadAttachments, uploadNotice, uploadProgressNotice,
 } from "@/components/browser-attachments";
 
 /** The content area only: the sidebar is deliberately outside this zone.
@@ -46,13 +46,17 @@ export function FilePathDropZone({ children, className, onContentRoot }: {
 	 * `dataTransfer.items` once the handler returns); the target is captured
 	 * now so the result lands where the drop did. */
 	const uploadDrop = async (event: React.DragEvent<HTMLElement>) => {
-		const entries = entriesFromDataTransfer(event.dataTransfer.items);
+		let entries: ReturnType<typeof entriesFromDataTransfer>;
+		try { entries = entriesFromDataTransfer(event.dataTransfer.items); }
+		catch { setNotice("The upload failed. Try again."); return; }
 		const focused = document.activeElement?.closest<HTMLElement>("[data-file-path-input]");
 		const editor = focused && event.currentTarget.contains(focused) ? focused : null;
 		const captured = editor ? null : capturePrimaryInput();
 		if (!editor && !captured) { setNotice("Open a chat to attach file paths."); return; }
 		if (attachmentUploadInProgress()) { setNotice("Wait for the current upload to finish."); return; }
-		setNotice("");
+		// Send stays locked from the folder scan through the last upload.
+		const release = beginAttachmentUpload();
+		setNotice("Preparing upload…");
 		try {
 			const items = await itemsFromEntries(entries);
 			if (items.length === 0) { setNotice("The upload failed. Try again."); return; }
@@ -72,6 +76,8 @@ export function FilePathDropZone({ children, className, onContentRoot }: {
 			setNotice(notices.join(" "));
 		} catch (error) {
 			setNotice(error instanceof UploadTooLargeError ? UPLOAD_TOO_LARGE_NOTICE : "The upload failed. Try again.");
+		} finally {
+			release();
 		}
 	};
 	return (

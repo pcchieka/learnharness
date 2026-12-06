@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { createAttachmentUploadRoute, resetAttachmentBatches } from "../src/server/attachment-uploads.ts";
 import {
 	UPLOAD_TOO_LARGE_NOTICE,
 	UploadTooLargeError,
 	attachmentUploadInProgress,
+	beginAttachmentUpload,
 	itemsFromEntries,
 	itemsFromFileList,
 	uploadAttachments,
@@ -221,4 +226,94 @@ test("itemsFromFileList uses webkitRelativePath for folders", () => {
 	assert.equal(itemsFromFileList([f, g], true)[0]!.relativePath, "Lecture/a.pdf");
 	assert.equal(itemsFromFileList([f, g], true)[1]!.relativePath, "b.pdf");
 	assert.equal(itemsFromFileList([f], false)[0]!.relativePath, "a.pdf");
+});
+
+/** Fake server that numbers same-name loose files the way the real one does. */
+function numberingFetch() {
+	const taken = new Set<string>();
+	const fetchImpl = (async (input: RequestInfo | URL) => {
+		const url = new URL(String(input), "http://localhost");
+		const name = url.searchParams.get("name") ?? "";
+		const top = name.split("/")[0]!;
+		if (name.includes("/") || url.searchParams.get("directory") === "1") {
+			return json({ path: `${UPLOADS}/${name}`, root: `${UPLOADS}/${top}`, readable: true, uploads: UPLOADS });
+		}
+		let saved = name;
+		for (let n = 2; taken.has(saved); n++) saved = name.replace(/(\.[^.]*)?$/, (ext) => ` (${n})${ext}`);
+		taken.add(saved);
+		return json({ path: `${UPLOADS}/${saved}`, root: `${UPLOADS}/${saved}`, readable: true, uploads: UPLOADS });
+	}) as typeof fetch;
+	return fetchImpl;
+}
+
+test("two same-name loose files each insert their own saved path", async () => {
+	const outcome = await uploadAttachments(
+		[
+			{ kind: "file", file: file("lecture.pdf"), relativePath: "lecture.pdf" },
+			{ kind: "file", file: file("lecture.pdf"), relativePath: "lecture.pdf" },
+		],
+		{ fetchImpl: numberingFetch() },
+	);
+	assert.deepEqual(outcome.paths, [`${UPLOADS}/lecture.pdf`, `${UPLOADS}/lecture (2).pdf`]);
+	assert.deepEqual(outcome.failed, []);
+});
+
+test("a loose file and a same-named folder in one batch keep both references in order", async () => {
+	const outcome = await uploadAttachments(
+		[
+			{ kind: "file", file: file("notes"), relativePath: "notes" },
+			{ kind: "file", file: file("a.pdf"), relativePath: "notes/a.pdf" },
+			{ kind: "file", file: file("c.pdf"), relativePath: "c.pdf" },
+			{ kind: "directory", relativePath: "notes/empty" },
+		],
+		{ fetchImpl: numberingFetch() },
+	);
+	assert.deepEqual(outcome.paths, [`${UPLOADS}/notes`, `${UPLOADS}/notes/`, `${UPLOADS}/c.pdf`]);
+});
+
+test("end to end: same-name loose files and a same-named folder stay distinct on disk and in the draft", async () => {
+	resetAttachmentBatches();
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lh-attach-e2e-"));
+	try {
+		const uploads = path.join(tmp, "uploads");
+		const route = createAttachmentUploadRoute({ uploadsRoot: () => uploads, policy: () => ({ restricted: false, folders: [] }), env: {} });
+		const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) =>
+			route.PUT(new Request(new URL(String(input), "http://localhost"), init))) as typeof fetch;
+		const named = (name: string, text: string) => new File([text], name);
+		const outcome = await uploadAttachments(
+			[
+				{ kind: "file", file: named("lecture.pdf", "one"), relativePath: "lecture.pdf" },
+				{ kind: "file", file: named("lecture.pdf", "two"), relativePath: "lecture.pdf" },
+				{ kind: "file", file: named("a.pdf", "in folder"), relativePath: "lecture.pdf/a.pdf" },
+			],
+			{ fetchImpl },
+		);
+		assert.deepEqual(outcome.failed, []);
+		assert.equal(outcome.paths.length, 3);
+		const [first, second, folder] = outcome.paths as [string, string, string];
+		assert.equal(fs.readFileSync(first, "utf8"), "one");
+		assert.equal(fs.readFileSync(second, "utf8"), "two");
+		assert.notEqual(first, second);
+		assert.ok(folder.endsWith(path.sep), folder);
+		assert.equal(fs.readFileSync(path.join(folder, "a.pdf"), "utf8"), "in folder");
+		assert.ok(![first, second].includes(folder.slice(0, -1)), "the folder never merges with a loose file");
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("beginAttachmentUpload holds the lock until released, once, and nests with uploads", async () => {
+	assert.equal(attachmentUploadInProgress(), false);
+	const release = beginAttachmentUpload();
+	assert.equal(attachmentUploadInProgress(), true);
+	const { fetchImpl } = fakeFetch();
+	await uploadAttachments([{ kind: "file", file: file("a"), relativePath: "a" }], { fetchImpl });
+	assert.equal(attachmentUploadInProgress(), true, "a finished upload does not drop an outer hold");
+	release();
+	release();
+	assert.equal(attachmentUploadInProgress(), false);
+	const again = beginAttachmentUpload();
+	assert.equal(attachmentUploadInProgress(), true, "a double release never under-counts");
+	again();
+	assert.equal(attachmentUploadInProgress(), false);
 });

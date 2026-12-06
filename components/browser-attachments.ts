@@ -43,6 +43,19 @@ function subscribe(listener: () => void): () => void {
 
 export function attachmentUploadInProgress(): boolean { return inFlight > 0; }
 
+/** Hold the upload lock (e.g. while a dropped folder is still being read).
+ * Returns the release; calling it more than once releases only once. Holds
+ * nest: the lock stays on until every hold is released. */
+export function beginAttachmentUpload(): () => void {
+	changeInFlight(1);
+	let held = true;
+	return () => {
+		if (!held) return;
+		held = false;
+		changeInFlight(-1);
+	};
+}
+
 export function useAttachmentUploading(): boolean {
 	return useSyncExternalStore(subscribe, attachmentUploadInProgress, () => false);
 }
@@ -88,24 +101,25 @@ export async function uploadAttachments(
 	const fetchImpl = options.fetchImpl ?? fetch;
 	const batch = newBatchId();
 	const failed: string[] = [];
-	// Keyed by top-level segment, in order of first appearance.
+	// One entry per loose file (each is saved under its own name, even when
+	// names repeat) and one per folder top segment, in order of first appearance.
 	const tops = new Map<string, { loose: string | null; root: string | null; nested: boolean }>();
 	let readable = true;
 	let uploadsFolder: string | null = null;
 
-	changeInFlight(1);
+	const release = beginAttachmentUpload();
 	try {
 		for (const [index, item] of items.entries()) {
 			options.onProgress?.(index + 1, items.length);
 			const segments = item.relativePath.split("/");
 			const top = segments[0] ?? item.relativePath;
 			const nested = item.kind === "directory" || segments.length > 1;
-			let entry = tops.get(top);
+			const key = nested ? `folder:${top}` : `file:${index}`;
+			let entry = tops.get(key);
 			if (!entry) {
-				entry = { loose: null, root: null, nested: false };
-				tops.set(top, entry);
+				entry = { loose: null, root: null, nested };
+				tops.set(key, entry);
 			}
-			if (nested) entry.nested = true;
 			const saved = await uploadOne(item, batch, fetchImpl);
 			if (!saved) {
 				failed.push(item.relativePath);
@@ -117,7 +131,7 @@ export async function uploadAttachments(
 			if (!nested) entry.loose = saved.path;
 		}
 	} finally {
-		changeInFlight(-1);
+		release();
 	}
 
 	const paths: string[] = [];

@@ -5,7 +5,10 @@ import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { MAX_ATTACHMENT_BATCH_BYTES, MAX_ATTACHMENT_BATCH_LABEL } from "../../lib/attachment-upload-limits.ts";
-import { isWithin } from "../agent/tools/file-access.ts";
+import { PATHS } from "../../config.ts";
+import { isWithin, realSourcePath, resolvePolicy, type FileAccessPolicy } from "../agent/tools/file-access.ts";
+import { apiRequestRefusal } from "./desktop-access.ts";
+import { fileAccessPolicy } from "./file-access.ts";
 
 export class AttachmentUploadError extends Error {
 	constructor(message: string, readonly status: 400 | 409 | 413) {
@@ -209,4 +212,55 @@ export async function saveAttachmentUpload(
 	} finally {
 		await fsp.rm(temp, { force: true });
 	}
+}
+
+/** Whether the agent may read the uploads folder under the current file-access policy. */
+export function uploadsReadable(uploadsRoot: string, policy: () => FileAccessPolicy): boolean {
+	try {
+		const resolved = resolvePolicy(policy());
+		if (!resolved.restricted) return true;
+		const real = realSourcePath(uploadsRoot);
+		return resolved.folders.some((folder) => isWithin(real, folder));
+	} catch {
+		return false;
+	}
+}
+
+export function createAttachmentUploadRoute(options: {
+	uploadsRoot?: () => string;
+	policy?: () => FileAccessPolicy;
+	env?: Record<string, string | undefined>;
+	now?: () => Date;
+} = {}) {
+	const uploadsRoot = options.uploadsRoot ?? (() => path.join(PATHS.data, "uploads"));
+	const policy = options.policy ?? fileAccessPolicy;
+	const json = (body: unknown, status: number) => Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
+	return {
+		async PUT(request: Request): Promise<Response> {
+			// The API policy runs before the body is touched.
+			const refusal = apiRequestRefusal(request, options.env);
+			if (refusal) return json({ error: refusal }, 403);
+			const params = new URL(request.url).searchParams;
+			const batch = params.get("batch") ?? "";
+			const name = params.get("name");
+			if (!isUploadBatchId(batch)) return json({ error: "Missing or invalid upload batch." }, 400);
+			if (!name) return json({ error: "Missing file name." }, 400);
+			const length = request.headers.get("content-length");
+			const declared = length === null ? Number.NaN : Number(length);
+			try {
+				const root = uploadsRoot();
+				const saved = await saveAttachmentUpload(
+					{
+						batch, name, directory: params.get("directory") === "1", body: request.body,
+						...(Number.isFinite(declared) ? { declaredBytes: declared } : {}),
+					},
+					{ uploadsRoot: root, ...(options.now ? { now: options.now } : {}) },
+				);
+				return json({ ...saved, readable: uploadsReadable(root, policy), uploads: root }, 200);
+			} catch (error) {
+				if (error instanceof AttachmentUploadError) return json({ error: error.message }, error.status);
+				return json({ error: "Could not save the upload." }, 500);
+			}
+		},
+	};
 }

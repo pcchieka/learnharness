@@ -1,0 +1,212 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { MAX_ATTACHMENT_BATCH_BYTES, MAX_ATTACHMENT_BATCH_LABEL } from "../../lib/attachment-upload-limits.ts";
+import { isWithin } from "../agent/tools/file-access.ts";
+
+export class AttachmentUploadError extends Error {
+	constructor(message: string, readonly status: 400 | 409 | 413) {
+		super(message);
+		this.name = "AttachmentUploadError";
+	}
+}
+
+const BATCH_TTL_MS = 60 * 60 * 1000;
+const MAX_SEGMENT_BYTES = 255;
+
+interface Batch {
+	date: string;
+	bytes: number;
+	/** top-level segment -> reserved folder name (promise so parallel items share one reservation) */
+	roots: Map<string, Promise<string>>;
+	expires: number;
+}
+
+const batches = new Map<string, Batch>();
+
+/** Tests only. */
+export function resetAttachmentBatches(): void {
+	batches.clear();
+}
+
+export function isUploadBatchId(batch: string): boolean {
+	return /^[A-Za-z0-9-]{8,64}$/.test(batch);
+}
+
+/** Split a client-supplied relative name into safe path segments. */
+export function uploadSegments(name: string): string[] {
+	const invalid = () => new AttachmentUploadError("That file name can't be uploaded.", 400);
+	if (!name) throw invalid();
+	const segments = name.split("/");
+	for (const segment of segments) {
+		if (
+			segment === "" || segment === "." || segment === ".." ||
+			/[\\:\u0000-\u001f\u007f]/.test(segment) ||
+			Buffer.byteLength(segment, "utf8") > MAX_SEGMENT_BYTES
+		) throw invalid();
+	}
+	return segments;
+}
+
+function localDate(date: Date): string {
+	const pad = (n: number) => String(n).padStart(2, "0");
+	return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+function suffixed(name: string, n: number): string {
+	if (n === 1) return name;
+	const ext = path.extname(name);
+	return `${name.slice(0, name.length - ext.length)} (${n})${ext}`;
+}
+
+function suffixedFolder(name: string, n: number): string {
+	return n === 1 ? name : `${name} (${n})`;
+}
+
+/** Create the first free `<name>`, `<name> (2)`, ... directory; returns its final name. */
+async function reserveFolder(dateDir: string, name: string): Promise<string> {
+	for (let n = 1; ; n++) {
+		const candidate = suffixedFolder(name, n);
+		try {
+			await fsp.mkdir(path.join(dateDir, candidate));
+			return candidate;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		}
+	}
+}
+
+/** Hard-link `temp` to the first free top-level name; never overwrites. */
+async function linkLoose(temp: string, dateDir: string, name: string): Promise<string> {
+	for (let n = 1; ; n++) {
+		const candidate = path.join(dateDir, suffixed(name, n));
+		try {
+			await fsp.link(temp, candidate);
+			return candidate;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		}
+	}
+}
+
+function overCap(): AttachmentUploadError {
+	return new AttachmentUploadError(`Uploads are limited to ${MAX_ATTACHMENT_BATCH_LABEL} at a time.`, 413);
+}
+
+async function streamToTemp(
+	body: ReadableStream<Uint8Array>,
+	temp: string,
+	onBytes: (n: number) => void,
+): Promise<void> {
+	const counter = new Transform({
+		transform(chunk: Buffer, _enc, callback) {
+			try {
+				onBytes(chunk.length);
+				callback(null, chunk);
+			} catch (error) {
+				callback(error as Error);
+			}
+		},
+	});
+	await pipeline(
+		Readable.fromWeb(body as unknown as import("node:stream/web").ReadableStream),
+		counter,
+		fs.createWriteStream(temp, { flags: "wx" }),
+	);
+}
+
+export async function saveAttachmentUpload(
+	input: { batch: string; name: string; directory: boolean; body: ReadableStream<Uint8Array> | null; declaredBytes?: number },
+	options: { uploadsRoot: string; now?: () => Date; maxBatchBytes?: number },
+): Promise<{ path: string; root: string }> {
+	const segments = uploadSegments(input.name);
+	const max = options.maxBatchBytes ?? MAX_ATTACHMENT_BATCH_BYTES;
+	const clock = options.now ?? (() => new Date());
+	const stamp = clock();
+	const time = stamp.getTime();
+
+	for (const [id, entry] of batches) if (entry.expires <= time) batches.delete(id);
+	let batch = batches.get(input.batch);
+	if (!batch) {
+		batch = { date: localDate(stamp), bytes: 0, roots: new Map(), expires: 0 };
+		batches.set(input.batch, batch);
+	}
+	batch.expires = time + BATCH_TTL_MS;
+
+	if (input.directory && input.body) {
+		// A directory item carries no content; refuse any bytes.
+		const reader = input.body.getReader();
+		const first = await reader.read();
+		await reader.cancel().catch(() => undefined);
+		if (!first.done && first.value && first.value.length > 0) {
+			throw new AttachmentUploadError("A folder entry can't contain data.", 400);
+		}
+	}
+	if (!input.directory && input.declaredBytes !== undefined && batch.bytes + input.declaredBytes > max) throw overCap();
+
+	const uploadsRoot = path.resolve(options.uploadsRoot);
+	const dateDir = path.join(uploadsRoot, batch.date);
+	await fsp.mkdir(dateDir, { recursive: true });
+
+	const top = segments[0]!;
+	const nested = segments.length > 1;
+	const reservedRoot = async (): Promise<string> => {
+		let reserved = batch.roots.get(top);
+		if (!reserved) {
+			reserved = reserveFolder(dateDir, top);
+			batch.roots.set(top, reserved);
+			reserved.catch(() => batch.roots.delete(top));
+		}
+		return path.join(dateDir, await reserved);
+	};
+	const contained = (target: string): string => {
+		if (!isWithin(target, uploadsRoot)) throw new AttachmentUploadError("That file name can't be uploaded.", 400);
+		return target;
+	};
+
+	if (input.directory) {
+		const rootDir = await reservedRoot();
+		const dir = contained(path.join(rootDir, ...segments.slice(1)));
+		await fsp.mkdir(dir, { recursive: true });
+		return { path: dir, root: rootDir };
+	}
+
+	if (!input.body) throw new AttachmentUploadError("The upload had no content.", 400);
+
+	const temp = path.join(dateDir, `.lh-upload-${randomUUID()}.part`);
+	let counted = 0;
+	try {
+		await streamToTemp(input.body, temp, (n) => {
+			counted += n;
+			batch.bytes += n;
+			if (batch.bytes > max) throw overCap();
+		});
+		let finalPath: string;
+		let rootPath: string;
+		if (!nested) {
+			finalPath = contained(await linkLoose(temp, dateDir, top));
+			rootPath = finalPath;
+		} else {
+			rootPath = await reservedRoot();
+			finalPath = contained(path.join(rootPath, ...segments.slice(1)));
+			await fsp.mkdir(path.dirname(finalPath), { recursive: true });
+			try {
+				await fsp.link(temp, finalPath);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+					throw new AttachmentUploadError("A file with that name was already uploaded in this folder.", 409);
+				}
+				throw error;
+			}
+		}
+		return { path: finalPath, root: rootPath };
+	} catch (error) {
+		batch.bytes -= counted;
+		throw error;
+	} finally {
+		await fsp.rm(temp, { force: true });
+	}
+}

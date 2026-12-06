@@ -3,10 +3,12 @@
 import { useEffect, useRef, useState } from "react";
 import { FileSymlinkIcon, XIcon } from "lucide-react";
 import { directoryReferencePath, quoteFilePath } from "@/src/core";
-import { appendToPrimaryInput } from "@/components/dictation";
+import { appendToPrimaryInput, capturePrimaryInput } from "@/components/dictation";
 import { INSERT_FILE_PATHS_EVENT } from "@/components/path-input";
-
-export const BROWSER_NOTICE = "Local file paths can only be attached in the desktop app. You can paste a full path instead.";
+import {
+	UPLOAD_TOO_LARGE_NOTICE, UploadTooLargeError, attachmentUploadInProgress, entriesFromDataTransfer, itemsFromEntries,
+	uploadAttachments, uploadNotice, uploadProgressNotice,
+} from "@/components/browser-attachments";
 
 /** The content area only: the sidebar is deliberately outside this zone.
  * Existing files stay where they are; only quoted path strings enter drafts. */
@@ -39,6 +41,39 @@ export function FilePathDropZone({ children, className, onContentRoot }: {
 			window.removeEventListener("drop", preventOutsideNavigation);
 		};
 	}, []);
+	/** Browser drop: a File has no local path, so upload and insert the saved
+	 * server paths. Entries are read synchronously (the browser empties
+	 * `dataTransfer.items` once the handler returns); the target is captured
+	 * now so the result lands where the drop did. */
+	const uploadDrop = async (event: React.DragEvent<HTMLElement>) => {
+		const entries = entriesFromDataTransfer(event.dataTransfer.items);
+		const focused = document.activeElement?.closest<HTMLElement>("[data-file-path-input]");
+		const editor = focused && event.currentTarget.contains(focused) ? focused : null;
+		const captured = editor ? null : capturePrimaryInput();
+		if (!editor && !captured) { setNotice("Open a chat to attach file paths."); return; }
+		if (attachmentUploadInProgress()) { setNotice("Wait for the current upload to finish."); return; }
+		setNotice("");
+		try {
+			const items = await itemsFromEntries(entries);
+			if (items.length === 0) { setNotice("The upload failed. Try again."); return; }
+			setNotice(uploadProgressNotice(1, items.length));
+			const outcome = await uploadAttachments(items, { onProgress: (current, total) => setNotice(uploadProgressNotice(current, total)) });
+			const notices: string[] = [];
+			if (outcome.paths.length > 0) {
+				let inserted: boolean;
+				if (editor) {
+					inserted = editor.isConnected;
+					if (inserted) editor.dispatchEvent(new CustomEvent(INSERT_FILE_PATHS_EVENT, { detail: outcome.paths }));
+				} else inserted = captured!.append(outcome.paths.map(quoteFilePath).join(" "));
+				if (!inserted) notices.push("Upload finished, but the draft it was for is closed.");
+			}
+			const final = uploadNotice(outcome);
+			if (final) notices.push(final);
+			setNotice(notices.join(" "));
+		} catch (error) {
+			setNotice(error instanceof UploadTooLargeError ? UPLOAD_TOO_LARGE_NOTICE : "The upload failed. Try again.");
+		}
+	};
 	return (
 		<main
 			ref={root}
@@ -49,7 +84,8 @@ export function FilePathDropZone({ children, className, onContentRoot }: {
 				event.preventDefault();
 				depth.current++;
 				setDragging(true);
-				setNotice("");
+				// A running upload's progress notice must not vanish mid-upload.
+				if (!attachmentUploadInProgress()) setNotice("");
 			}}
 			onDragOver={(event) => {
 				if (!hasFiles(event)) return;
@@ -68,7 +104,7 @@ export function FilePathDropZone({ children, className, onContentRoot }: {
 				event.stopPropagation();
 				clearDrag();
 				const resolve = window.lh?.getPathForFile;
-				if (!resolve) { setNotice(BROWSER_NOTICE); return; }
+				if (!resolve) { void uploadDrop(event); return; }
 				// Inspect only the dropped item's type, never traverse its entries.
 				// Positively known directories get a durable trailing separator.
 				const entries = Array.from(event.dataTransfer.items).filter((item) => item.kind === "file");
@@ -104,7 +140,7 @@ export function FilePathDropZone({ children, className, onContentRoot }: {
 				<div data-testid="file-path-drop-indicator" className="pointer-events-none absolute inset-2 z-50 flex items-center justify-center rounded-xl border-2 border-dashed border-primary bg-background/85 p-6 text-center backdrop-blur-sm">
 					<div className="flex max-w-md flex-col items-center gap-3">
 						<FileSymlinkIcon className="size-8 text-primary" aria-hidden />
-						<span className="font-ui text-sm">{window.lh?.getPathForFile ? "Drop to attach file paths" : BROWSER_NOTICE}</span>
+						<span className="font-ui text-sm">{window.lh?.getPathForFile ? "Drop to attach file paths" : "Drop to upload files"}</span>
 					</div>
 				</div>
 			)}

@@ -245,6 +245,23 @@ export function appendToPrimaryInput(text: string): boolean {
 	return true;
 }
 
+/** Capture the default destination now, for work that finishes later (an
+ * upload). `append` returns false, without calling, once that destination is
+ * no longer the registered one. */
+export function capturePrimaryInput(): { append(text: string): boolean } | null {
+	const question = questionTarget;
+	const composer = composerTarget;
+	const target = question ?? composer;
+	if (!target) return null;
+	return {
+		append(text) {
+			if (question ? questionTarget !== question : composerTarget !== composer) return false;
+			target(text);
+			return true;
+		},
+	};
+}
+
 /* The CORE finisher registry: the pending question's dock needs finish()
  * without a prop bridge. Explicit plugin controllers never register here;
  * their submit paths await their own controller.finish(). */

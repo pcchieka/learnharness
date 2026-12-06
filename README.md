@@ -31,7 +31,7 @@ Instead of just giving you an explanation, it uses your answers and thinking to 
 
 **Think out loud.** The thinking fields let you explain your reasoning, uncertainties, and reactions in your own words. This is how the agent gets a detailed picture rather than just a record of right and wrong answers. You can type or use dictation.
 
-**Bring your files.** In the desktop app, attach PDFs, photos, or any other file with the paperclip, or drag them in. The file stays where it is: the message carries its path, and the agent reads it from there.
+**Bring your files.** Attach PDFs, photos, or any other file with the paperclip, or drag them in. In the desktop app the file stays where it is: the message carries its path, and the agent reads it from there. In a browser, files and folders are uploaded as a copy to `data/uploads/<date>/` on the server (under `LH_DATA_DIR` when set), kept until you delete it, up to 500 MB per upload. If File access is restricted, add the uploads folder so the agent can read uploads.
 
 The agent can also research questions in the background, create visual explanations, show your own images in the lesson and mark them up with arrows and labels (including figures it crops straight out of your PDFs, such as lecture slides), and build interactive demonstrations.
 

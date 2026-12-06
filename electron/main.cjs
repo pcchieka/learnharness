@@ -24,7 +24,7 @@
  *     would shadow every settings-page key change until restart.
  */
 
-const { app, BrowserWindow, Menu, ipcMain, nativeTheme, session, shell, dialog } = require("electron");
+const { app, BrowserWindow, Menu, ipcMain, nativeTheme, screen, session, shell, dialog } = require("electron");
 const { pickAttachmentPath } = require("./attachment-picker.cjs");
 const { createChatGPT, fileStore } = require("./chatgpt.cjs");
 const { attachChatGPTChild, trustedSender, chatGPTControl } = require("./chatgpt-ipc.cjs");
@@ -40,9 +40,9 @@ const http = require("node:http");
 const net = require("node:net");
 const path = require("node:path");
 
-// Mirrors SIDEBAR_AUTOCLOSE in components/sidebar.tsx — keep in sync (the
-// renderer owns the number; this is the IPC widen target).
-const SIDEBAR_AUTOCLOSE = 928;
+// Sidebar auto-close widen target: the renderer sends 640 + the user's
+// sidebar width (resizable, 2026-12-06); electron/sidebar-width.cjs clamps it.
+const { expandWindowTarget } = require("./sidebar-width.cjs");
 
 const PRODUCT_NAME = "LearnHarness";
 
@@ -364,9 +364,9 @@ function createWindow(url, beforeLoad) {
 		// Narrow-window behavior (owner, 2026-09-17): 640px is the floor —
 		// below it even a wrapped chrome row gets cramped and the chat header
 		// (lights gutter 92 + toggle + title) runs out of room. The sidebar
-		// auto-closes below 928 = 640 + 288 (sidebar) in the renderer
-		// (components/sidebar.tsx, SIDEBAR_AUTOCLOSE); its "lh:expand-window"
-		// IPC widens the window back to that threshold.
+		// auto-closes below 640 + the sidebar width (288 by default, user-
+		// resizable) in the renderer (components/sidebar.tsx); its
+		// "lh:expand-window" IPC widens the window back to that threshold.
 		minWidth: 640,
 		minHeight: 600,
 	});
@@ -823,18 +823,18 @@ async function main() {
 	});
 
 	// Sidebar-at-narrow-window (owner, 2026-09-17): the renderer auto-closes
-	// the sidebar below SIDEBAR_AUTOCLOSE (928px); opening it again at that
+	// the sidebar below 640 + its width (928px at the default); opening it again at that
 	// width asks the window to widen instead — the layout never has to
 	// accommodate a narrow window + open sidebar. Top-left stays fixed, the
 	// window grows right. No-op when already wide.
 	// The renderer's first paint can race did-finish-load — it asks for
 	// the current factor itself (mirrors "lh:zoom" pushes).
 	ipcMain.handle("lh:zoom:get", (event) => BrowserWindow.fromWebContents(event.sender)?.webContents.getZoomFactor() ?? 1);
-	ipcMain.on("lh:expand-window", (event) => {
+	ipcMain.on("lh:expand-window", (event, requested) => {
 		const win = BrowserWindow.fromWebContents(event.sender);
 		if (!win) return;
 		const { x, y, width, height } = win.getBounds();
-		const target = SIDEBAR_AUTOCLOSE;
+		const target = expandWindowTarget(requested, screen.getDisplayMatching(win.getBounds()).workArea.width);
 		if (width < target) win.setBounds({ x, y, width: target, height });
 	});
 	// The renderer reports every appearance write (and the record on load):

@@ -92,10 +92,24 @@ describe("PUT /api/attachments", () => {
 		assert.equal(long.status, 400);
 	});
 
-	it("does not leak details for unexpected failures", async () => {
+	it("does not leak details for unexpected failures, but logs them server-side", async (t) => {
+		const logged = t.mock.method(console, "error", () => {});
 		fs.writeFileSync(uploads, "a file where the folder should be");
 		const response = await route().PUT(put("batch=batch-0001&name=a.txt"));
 		assert.equal(response.status, 500);
 		assert.deepEqual(await response.json(), { error: "Could not save the upload." });
+		assert.equal(logged.mock.callCount(), 1);
+		const cause = logged.mock.calls[0]!.arguments.at(-1) as NodeJS.ErrnoException;
+		assert.ok(cause instanceof Error && typeof cause.code === "string", "the underlying error is logged");
+	});
+
+	it("refuses a truncated body (content-length 10, 3 bytes sent) and saves nothing", async () => {
+		const response = await route().PUT(put("batch=batch-0001&name=a.txt", "abc", { "content-length": "10" }));
+		assert.equal(response.status, 400);
+		assert.deepEqual(await response.json(), { error: "The upload was incomplete. Try again." });
+		const files = fs.existsSync(uploads)
+			? fs.readdirSync(uploads, { recursive: true, withFileTypes: true }).filter((e) => e.isFile())
+			: [];
+		assert.deepEqual(files, []);
 	});
 });

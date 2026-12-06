@@ -118,6 +118,19 @@ describe("saveAttachmentUpload", () => {
 		);
 	});
 
+	it("refuses a body shorter or longer than its declared size with 400 and saves nothing", async () => {
+		for (const [name, content, declared] of [["short.bin", "abc", 10], ["long.bin", "abcdef", 2], ["Dir/short.bin", "abc", 10]] as const) {
+			await assert.rejects(
+				save("batch-0001", name, content, { declaredBytes: declared }),
+				(error) => error instanceof AttachmentUploadError && error.status === 400 && error.message === "The upload was incomplete. Try again.",
+				name,
+			);
+		}
+		assert.deepEqual(allFiles(root).filter((f) => fs.statSync(f).isFile()), []);
+		const ok = await save("batch-0001", "exact.bin", "abc", { declaredBytes: 3, maxBatchBytes: 3 });
+		assert.equal(fs.readFileSync(ok.path, "utf8"), "abc", "refused bytes no longer count toward the batch cap");
+	});
+
 	it("409 for a duplicate file inside the same folder batch", async () => {
 		await save("batch-0001", "Lecture/a.pdf");
 		await assert.rejects(save("batch-0001", "Lecture/a.pdf"), (error) => error instanceof AttachmentUploadError && error.status === 409);

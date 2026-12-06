@@ -69,12 +69,13 @@ function suffixedFolder(name: string, n: number): string {
 	return n === 1 ? name : `${name} (${n})`;
 }
 
-/** Create the first free `<name>`, `<name> (2)`, ... directory; returns its final name. */
-async function reserveFolder(dateDir: string, name: string): Promise<string> {
+/** Create the first free `<name>`, `<name> (2)`, ... directory; returns its final name.
+ * `contained` vets each candidate before anything is created. */
+async function reserveFolder(dateDir: string, name: string, contained: (target: string) => string): Promise<string> {
 	for (let n = 1; ; n++) {
 		const candidate = suffixedFolder(name, n);
 		try {
-			await fsp.mkdir(path.join(dateDir, candidate));
+			await fsp.mkdir(contained(path.join(dateDir, candidate)));
 			return candidate;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
@@ -82,10 +83,11 @@ async function reserveFolder(dateDir: string, name: string): Promise<string> {
 	}
 }
 
-/** Hard-link `temp` to the first free top-level name; never overwrites. */
-async function linkLoose(temp: string, dateDir: string, name: string): Promise<string> {
+/** Hard-link `temp` to the first free top-level name; never overwrites.
+ * `contained` vets each candidate before anything is written. */
+async function linkLoose(temp: string, dateDir: string, name: string, contained: (target: string) => string): Promise<string> {
 	for (let n = 1; ; n++) {
-		const candidate = path.join(dateDir, suffixed(name, n));
+		const candidate = contained(path.join(dateDir, suffixed(name, n)));
 		try {
 			await fsp.link(temp, candidate);
 			return candidate;
@@ -156,18 +158,18 @@ export async function saveAttachmentUpload(
 
 	const top = segments[0]!;
 	const nested = segments.length > 1;
+	const contained = (target: string): string => {
+		if (!isWithin(target, uploadsRoot)) throw new AttachmentUploadError("That file name can't be uploaded.", 400);
+		return target;
+	};
 	const reservedRoot = async (): Promise<string> => {
 		let reserved = batch.roots.get(top);
 		if (!reserved) {
-			reserved = reserveFolder(dateDir, top);
+			reserved = reserveFolder(dateDir, top, contained);
 			batch.roots.set(top, reserved);
 			reserved.catch(() => batch.roots.delete(top));
 		}
 		return path.join(dateDir, await reserved);
-	};
-	const contained = (target: string): string => {
-		if (!isWithin(target, uploadsRoot)) throw new AttachmentUploadError("That file name can't be uploaded.", 400);
-		return target;
 	};
 
 	if (input.directory) {
@@ -187,10 +189,14 @@ export async function saveAttachmentUpload(
 			batch.bytes += n;
 			if (batch.bytes > max) throw overCap();
 		});
+		// A dropped connection can end the body early; never keep a partial file.
+		if (input.declaredBytes !== undefined && counted !== input.declaredBytes) {
+			throw new AttachmentUploadError("The upload was incomplete. Try again.", 400);
+		}
 		let finalPath: string;
 		let rootPath: string;
 		if (!nested) {
-			finalPath = contained(await linkLoose(temp, dateDir, top));
+			finalPath = await linkLoose(temp, dateDir, top, contained);
 			rootPath = finalPath;
 		} else {
 			rootPath = await reservedRoot();
@@ -259,6 +265,7 @@ export function createAttachmentUploadRoute(options: {
 				return json({ ...saved, readable: uploadsReadable(root, policy), uploads: root }, 200);
 			} catch (error) {
 				if (error instanceof AttachmentUploadError) return json({ error: error.message }, error.status);
+				console.error("[attachments] Could not save the upload:", error);
 				return json({ error: "Could not save the upload." }, 500);
 			}
 		},

@@ -40,6 +40,17 @@ export function parseStoredSidebarWidth(raw: string | null): number {
 	return Math.max(SIDEBAR_MIN_WIDTH, Math.round(n));
 }
 
+/**
+ * Desktop: the width to show on a screen that can't hold page + saved width
+ * (owner, 2026-12-06 — "fit for now, keep the setting"): the widest that
+ * fits this screen, while the saved width stays stored for a bigger screen.
+ * Without it a too-wide saved width could never open (the window can't
+ * widen past the screen, and the edge only shows while open).
+ */
+export function sidebarFitWidth(width: number, screenWidth: number): number {
+	return Math.min(width, sidebarMaxWidth(screenWidth));
+}
+
 /** Electron window width below which the sidebar auto-closes (page + sidebar). */
 export function sidebarAutoCloseWidth(width: number): number {
 	return PAGE_MIN_WIDTH + width;

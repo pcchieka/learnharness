@@ -13,9 +13,16 @@ const DEFAULT_TARGET = 928;
 const MIN_TARGET = 866;
 const MAX_TARGET = 4000;
 
-function expandWindowTarget(requested) {
-	if (typeof requested !== "number" || !Number.isFinite(requested)) return DEFAULT_TARGET;
-	return Math.round(Math.min(Math.max(requested, MIN_TARGET), MAX_TARGET));
+// workAreaWidth: the display's usable width — never widen past the screen
+// (a window pushed off-screen, or ignored in full-screen, would leave the
+// sidebar unopenable). Ignored when missing or bogus.
+function expandWindowTarget(requested, workAreaWidth) {
+	const wanted = typeof requested === "number" && Number.isFinite(requested)
+		? Math.round(Math.min(Math.max(requested, MIN_TARGET), MAX_TARGET))
+		: DEFAULT_TARGET;
+	return typeof workAreaWidth === "number" && Number.isFinite(workAreaWidth) && workAreaWidth > 0
+		? Math.min(wanted, Math.floor(workAreaWidth))
+		: wanted;
 }
 
 module.exports = { expandWindowTarget };

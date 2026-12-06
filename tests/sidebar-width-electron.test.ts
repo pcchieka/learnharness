@@ -12,7 +12,7 @@ import { runInNewContext } from "node:vm";
  */
 const require = createRequire(import.meta.url);
 const { expandWindowTarget } = require("../electron/sidebar-width.cjs") as {
-	expandWindowTarget(requested: unknown): number;
+	expandWindowTarget(requested: unknown, workAreaWidth?: unknown): number;
 };
 
 describe("expandWindowTarget", () => {
@@ -30,6 +30,19 @@ describe("expandWindowTarget", () => {
 	it("clamps hostile numbers to 866 (640 page + 226 minimum) .. 4000", () => {
 		assert.equal(expandWindowTarget(-5), 866);
 		assert.equal(expandWindowTarget(1e9), 4000);
+	});
+});
+
+describe("expandWindowTarget on a small screen", () => {
+	it("never widens past the display's usable width", () => {
+		assert.equal(expandWindowTarget(1540, 1440), 1440);
+		assert.equal(expandWindowTarget(928, 1440), 928);
+		assert.equal(expandWindowTarget(928, 800), 800);
+	});
+
+	it("ignores a missing or bogus display width", () => {
+		assert.equal(expandWindowTarget(1040, undefined), 1040);
+		assert.equal(expandWindowTarget(1040, Number.NaN), 1040);
 	});
 });
 

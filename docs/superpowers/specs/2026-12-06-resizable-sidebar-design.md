@@ -17,6 +17,10 @@ show more text as the column widens.
 - Maximum width while dragging: window width − 640px (the page keeps ≥ 640px).
 - "Free drag, safety limits": the chosen width stays put; the sidebar does NOT
   rescale with the window.
+- Desktop app, saved width wider than this screen can hold (640 + width > screen):
+  "fit for now, keep the setting" (owner, after final review) — the sidebar opens at
+  the widest width that fits, the saved width stays for a bigger screen, and the
+  window is never widened past the display's usable width.
 
 ## Approaches
 - **Custom handle in `components/sidebar.tsx`** (chosen): pointer-event drag strip

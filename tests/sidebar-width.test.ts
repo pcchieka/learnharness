@@ -9,6 +9,7 @@ import {
 	SIDEBAR_MIN_WIDTH,
 	SIDEBAR_WIDTH_KEY,
 	sidebarAutoCloseWidth,
+	sidebarFitWidth,
 	sidebarMaxWidth,
 } from "../lib/sidebar-width.ts";
 
@@ -55,6 +56,16 @@ describe("sidebar width", () => {
 	it("the drag maximum leaves the 640px page, never below the minimum", () => {
 		assert.equal(sidebarMaxWidth(1600), 960);
 		assert.equal(sidebarMaxWidth(800), 226);
+	});
+
+	it("desktop: a saved width the screen can't hold opens at the widest that fits (owner, 2026-12-06)", () => {
+		// 900px saved on a big monitor, 1440px laptop screen: 1440 − 640 page.
+		assert.equal(sidebarFitWidth(900, 1440), 800);
+		// Fits already: unchanged.
+		assert.equal(sidebarFitWidth(288, 1440), 288);
+		assert.equal(sidebarFitWidth(800, 1440), 800);
+		// A screen too small even for the minimum: the minimum.
+		assert.equal(sidebarFitWidth(900, 800), 226);
 	});
 
 	it("auto-closes below the 640px page plus the sidebar", () => {

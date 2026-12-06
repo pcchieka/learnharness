@@ -25,6 +25,7 @@ import {
 	SIDEBAR_MIN_WIDTH,
 	SIDEBAR_WIDTH_KEY,
 	sidebarAutoCloseWidth,
+	sidebarFitWidth,
 	sidebarMaxWidth,
 } from "@/lib/sidebar-width";
 import { buildSessionTree, flattenSessionTree, folderDeletionScope, placementOf, type FolderDeletionScope, type SessionTreeNode } from "@/src/core";
@@ -119,7 +120,8 @@ declare global {
 type SidebarContextValue = {
 	open: boolean;
 	toggle: () => void;
-	/** The user's sidebar width in px (resizable, persisted). */
+	/** The sidebar width to show, in px: the saved width, or on desktop the
+	 *  widest this screen can hold if smaller (sidebarFitWidth). */
 	width: number;
 	/** Store + persist a width; callers clamp (clampSidebarWidth). */
 	setWidth: (w: number) => void;
@@ -158,6 +160,11 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 	// width is applied after mount (same hydration rule as `open`).
 	const [width, setWidthState] = useState(SIDEBAR_DEFAULT_WIDTH);
 	const [dragging, setDragging] = useState(false);
+	// Desktop only: the screen's usable width, so a saved width this screen
+	// can't hold opens at the widest that fits (sidebarFitWidth) while the
+	// saved width stays stored. Post-mount, so the first render matches SSR.
+	const [screenWidth, setScreenWidth] = useState<number | null>(null);
+	const shownWidth = screenWidth === null ? width : sidebarFitWidth(width, screenWidth);
 	const setWidth = useCallback((w: number) => {
 		setWidthState(w);
 		localStorage.setItem(SIDEBAR_WIDTH_KEY, String(w));
@@ -198,11 +205,14 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 	// narrow window never flashes the open sidebar on load.
 	useEffect(() => {
 		if (!IS_ELECTRON) return; // plain-browser tabs open freely
-		const onResize = () => setNarrow(window.innerWidth < sidebarAutoCloseWidth(width));
+		const onResize = () => {
+			setScreenWidth(window.screen.availWidth);
+			setNarrow(window.innerWidth < sidebarAutoCloseWidth(shownWidth));
+		};
 		onResize();
 		window.addEventListener("resize", onResize);
 		return () => window.removeEventListener("resize", onResize);
-	}, [width]);
+	}, [shownWidth]);
 
 	const toggle = useCallback(() => {
 		// Opening while narrow (auto-closed, or the user's own closed-at-
@@ -213,14 +223,14 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 		if (narrow && !open) {
 			localStorage.setItem(STORAGE_KEY, "0");
 			setOpen(true);
-			window.lh?.expandWindow(sidebarAutoCloseWidth(width));
+			window.lh?.expandWindow(sidebarAutoCloseWidth(shownWidth));
 			return;
 		}
 		setOpen((v) => {
 			localStorage.setItem(STORAGE_KEY, v ? "0" : "1");
 			return !v;
 		});
-	}, [narrow, open, width]);
+	}, [narrow, open, shownWidth]);
 
 	// ⌘B: the global shortcut dispatches kbdEventForAction("toggle-sidebar")
 	// and the context answers on exactly that name — the shared spelling
@@ -236,7 +246,7 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 	}, [toggle]);
 
 	return (
-		<SidebarContext.Provider value={{ open: open && !narrow, toggle, width, setWidth, setDragging }}>
+		<SidebarContext.Provider value={{ open: open && !narrow, toggle, width: shownWidth, setWidth, setDragging }}>
 			{/* transitions gated on mount: no slide-in flash on page load.
 			    Paused while the edge is dragged so the column tracks the
 			    cursor with no lag; select-none keeps the drag from
@@ -288,6 +298,14 @@ export function SidebarResizeHandle({
 		setActive(false);
 		onDragChange(false);
 	};
+	// Unmounted mid-drag (⌘B or the narrow-window auto-close while the edge
+	// is held): lostpointercapture never reaches this element, so release
+	// the app-wide drag state here — else select-none sticks on the app.
+	const onDragChangeRef = useRef(onDragChange);
+	onDragChangeRef.current = onDragChange;
+	useEffect(() => () => {
+		if (drag.current) onDragChangeRef.current(false);
+	}, []);
 	return (
 		<div
 			role="separator"

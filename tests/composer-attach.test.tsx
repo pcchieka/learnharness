@@ -12,6 +12,7 @@ import { afterEach, describe, it } from "node:test";
 import { parseHTML } from "linkedom";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Composer } from "../components/composer.tsx";
+import { enterAction } from "../components/composer.tsx";
 import { attachmentPopupPlacement, pathsForFiles } from "../components/attach-files-button.tsx";
 import { restorePathSelection } from "../components/path-input-dom.ts";
 import { quoteFilePath } from "../src/core/file-paths.ts";
@@ -20,7 +21,7 @@ import { InteractionLayersProvider, useInteractionLayers, type InteractionLayers
 let cleanup: (() => Promise<void>) | undefined;
 afterEach(async () => { await cleanup?.(); cleanup = undefined; });
 
-async function fixture({ desktop = true } = {}) {
+async function fixture({ desktop = true, fetchStub }: { desktop?: boolean; fetchStub?: typeof fetch } = {}) {
 	const { window: win, document: doc } = parseHTML("<html><body><div id='root'></div></body></html>");
 	let active: Element = doc.body;
 	Object.defineProperty(doc, "activeElement", { get: () => active });
@@ -35,6 +36,7 @@ async function fixture({ desktop = true } = {}) {
 	win.HTMLElement.prototype.getBoundingClientRect = () => ({ x: 200, y: 600, left: 200, right: 240, top: 600, bottom: 640, width: 40, height: 40, toJSON() {} });
 	const backingPaths = new Map<File, string>();
 	let pickerClicks = 0;
+	let folderPickerClicks = 0;
 	let folderCalls = 0;
 	let folderResult: string | null | Error = null;
 	let byteReads = 0;
@@ -44,6 +46,7 @@ async function fixture({ desktop = true } = {}) {
 	for (const [name, next] of Object.entries({
 		React, window: win, document: doc, Node: win.Node, HTMLElement: win.HTMLElement, Element: win.Element,
 		Event: win.Event, CustomEvent: win.CustomEvent, IS_REACT_ACT_ENVIRONMENT: true, innerWidth: 1000, innerHeight: 800,
+		...(fetchStub ? { fetch: fetchStub } : {}),
 	})) {
 		previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
 		Object.defineProperty(globalThis, name, { configurable: true, writable: true, value: next });
@@ -66,6 +69,8 @@ async function fixture({ desktop = true } = {}) {
 	await act(async () => { draw(); });
 	const picker = doc.querySelector<HTMLInputElement>('[data-testid="attach-files-input"]')!;
 	picker.click = () => { pickerClicks++; };
+	const folderPicker = doc.querySelector<HTMLInputElement>('[data-testid="attach-folder-input"]');
+	if (folderPicker) folderPicker.click = () => { folderPickerClicks++; };
 	cleanup = async () => {
 		await act(async () => { root.unmount(); });
 		for (const [name, descriptor] of previous) {
@@ -80,6 +85,13 @@ async function fixture({ desktop = true } = {}) {
 		doc,
 		controller,
 		get pickerClicks() { return pickerClicks; },
+		get folderPickerClicks() { return folderPickerClicks; },
+		get folderPicker() { return doc.querySelector<HTMLInputElement>('[data-testid="attach-folder-input"]'); },
+		async pickFolder(files: File[]) {
+			const input = doc.querySelector<HTMLInputElement>('[data-testid="attach-folder-input"]')!;
+			Object.defineProperty(input, "files", { configurable: true, value: files });
+			await act(async () => { input.dispatchEvent(new win.Event("change", { bubbles: true })); });
+		},
 		get folderCalls() { return folderCalls; },
 		get sends() { return sends; },
 		setFolderResult(result: typeof folderResult) { folderResult = result; },
@@ -105,6 +117,11 @@ async function fixture({ desktop = true } = {}) {
 			editor.focus();
 			restorePathSelection(editor, { anchor: offset, focus: offset });
 			doc.dispatchEvent(new win.Event("selectionchange"));
+		},
+		/** Starts a pick without waiting for its upload to settle. */
+		async startPick(files: File[]) {
+			Object.defineProperty(picker, "files", { configurable: true, value: files });
+			await act(async () => { picker.dispatchEvent(new win.Event("change", { bubbles: true })); await Promise.resolve(); });
 		},
 		async pick(files: File[]) {
 			Object.defineProperty(picker, "files", { configurable: true, value: files });
@@ -174,9 +191,9 @@ describe("composer attach button", () => {
 		assert.deepEqual(result, { paths: ["/notes/a.pdf"], skipped: 2 });
 	});
 
-	it("server render is the browser case: a disabled-looking paperclip between the input and Send", () => {
+	it("server render: an enabled paperclip between the input and Send", () => {
 		const html = renderToStaticMarkup(<Composer busy={false} value="" onChange={() => {}} onSend={() => {}} onStop={() => {}} canSend={false} />);
-		assert.match(html, /aria-label="Attach files"[^>]*aria-disabled="true"|aria-disabled="true"[^>]*aria-label="Attach files"/);
+		assert.ok(!html.includes('aria-disabled="true"'));
 		const editor = html.indexOf("data-file-path-input");
 		const attach = html.indexOf('data-testid="attach-files"');
 		const send = html.indexOf('aria-label="Send"');
@@ -287,12 +304,71 @@ describe("composer attach button", () => {
 		assert.equal(f.sends, 0);
 	});
 
-	it("browser: the button stays inert and the picker never opens", async () => {
-		const f = await fixture({ desktop: false });
-		assert.equal(f.button.getAttribute("aria-disabled"), "true");
+	it("browser: Files uploads and inserts the server paths at the caret", async () => {
+		const saved = "/srv/uploads/2026-12-06/a.pdf";
+		const f = await fixture({ desktop: false, fetchStub: (async () => new Response(JSON.stringify({ path: saved, root: saved, readable: true, uploads: "/srv/uploads" }))) as typeof fetch });
+		assert.equal(f.button.getAttribute("aria-disabled"), "false");
+		f.caret(4);
 		await act(async () => { f.button.click(); });
-		assert.equal(f.pickerClicks, 0);
-		await f.pick([f.file("a.pdf", "/a.pdf")]);
+		assert.deepEqual(Array.from(f.doc.querySelectorAll('[role="menuitem"]')).map((item) => item.textContent), ["Files", "Folder"]);
+		await f.choice("Files");
+		assert.equal(f.pickerClicks, 1);
+		await f.pick([f.file("a.pdf")]);
+		assert.equal(f.value, `read ${quoteFilePath(saved)} this`);
+		assert.equal(f.doc.querySelector('[role="status"]'), null);
+	});
+
+	it("browser: Folder uploads via the directory picker and inserts one folder reference", async () => {
+		const requests: string[] = [];
+		const f = await fixture({ desktop: false, fetchStub: (async (url: string) => {
+			requests.push(String(url));
+			const name = new URL(String(url), "http://x").searchParams.get("name")!;
+			const path = `/srv/uploads/2026-12-06/${name}`;
+			return new Response(JSON.stringify({ path, root: "/srv/uploads/2026-12-06/Lecture", readable: true, uploads: "/srv/uploads" }));
+		}) as unknown as typeof fetch });
+		assert.equal(f.folderPicker!.hasAttribute("webkitdirectory"), true);
+		f.caret(4);
+		await act(async () => { f.button.click(); });
+		await f.choice("Folder");
+		assert.equal(f.folderPickerClicks, 1);
+		const a = f.file("a.pdf"), b = f.file("b.pdf");
+		Object.defineProperty(a, "webkitRelativePath", { value: "Lecture/a.pdf" });
+		Object.defineProperty(b, "webkitRelativePath", { value: "Lecture/sub/b.pdf" });
+		await f.pickFolder([a, b]);
+		assert.equal(requests.length, 2);
+		assert.equal(f.value, "read `/srv/uploads/2026-12-06/Lecture/` this");
+		assert.ok(f.doc.querySelector(".lucide-folder"));
+	});
+
+	it("browser: an empty folder pick shows \"That folder is empty.\"", async () => {
+		const f = await fixture({ desktop: false, fetchStub: (async () => { throw new Error("no request"); }) as typeof fetch });
+		await f.pickFolder([]);
+		assert.equal(f.doc.querySelector('[role="status"]')?.textContent, "That folder is empty.");
 		assert.equal(f.value, "readthis");
+	});
+
+	it("browser: Send is disabled and Enter does not send while uploading", async () => {
+		let release!: (response: Response) => void;
+		const held = new Promise<Response>((resolve) => { release = resolve; });
+		const f = await fixture({ desktop: false, fetchStub: (() => held) as typeof fetch });
+		const send = f.doc.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!;
+		assert.equal(send.disabled, false);
+		await f.startPick([f.file("a.pdf")]);
+		assert.equal(send.disabled, true);
+		assert.equal(f.doc.querySelector('[role="status"]')?.textContent, "Uploading 1 of 1…");
+		const enter = Object.assign(new window.Event("keydown", { bubbles: true, cancelable: true }), { key: "Enter" });
+		await act(async () => { f.doc.querySelector("[data-file-path-input]")!.dispatchEvent(enter); });
+		assert.equal(f.sends, 0);
+		await act(async () => { release(new Response(JSON.stringify({ path: "/srv/uploads/x/a.pdf", root: "/srv/uploads/x/a.pdf", readable: true, uploads: "/srv/uploads" }))); await held; });
+		await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+		assert.equal(send.disabled, false);
+		await act(async () => { f.doc.querySelector("[data-file-path-input]")!.dispatchEvent(Object.assign(new window.Event("keydown", { bubbles: true, cancelable: true }), { key: "Enter" })); });
+		assert.equal(f.sends, 1);
+	});
+
+	it("enterAction blocks send but not stop while uploading", () => {
+		assert.equal(enterAction({ busy: false, canSend: true, uploading: true }), "none");
+		assert.equal(enterAction({ busy: true, canSend: false, uploading: true }), "stop");
+		assert.equal(enterAction({ busy: false, canSend: true }), "send");
 	});
 });

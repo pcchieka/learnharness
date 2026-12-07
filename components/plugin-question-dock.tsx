@@ -12,6 +12,7 @@ import { finishDictation, joinDictation, usePluginQuestionDictationTarget } from
 import { useOptionalInteractionLayers } from "./interaction-layers";
 import { isInteractionScopeEligible } from "./plugin-input-focus";
 import { useEnterSubmits } from "./enter-submits";
+import { attachmentUploadInProgress, useAttachmentUploading } from "./browser-attachments";
 import { ownPluginQuestionKeys, composingQuestionKey, pluginQuestionKeySuppressed } from "./plugin-question-keys";
 import { createQuestionEditorLease, type QuestionEditorLease } from "./plugin-question-editor";
 import { PluginQuestionPresentation, questionMountContext } from "./plugin-question-slots";
@@ -86,6 +87,8 @@ export function PluginQuestionDockContent({ viewReader, snapshot, chatId, draft,
 	const submit = useCallback(async () => {
 		const before = current.current;
 		const handle = lease.current;
+		// A dropped file lands in this dock's field; never answer without it.
+		if (attachmentUploadInProgress()) return;
 		if (latch.current || before.reconciliation !== "ready" || !before.ready || !before.expanded || before.reveal || !before.available || !before.registration || leaseRegistration.current !== before.registration || leaseKey.current !== keyOf(before.snapshot) || before.failed || !handle?.ready || !isInteractionScopeEligible(root.current, controller)) return;
 		latch.current = true; setSubmitting(true);
 		try {
@@ -102,7 +105,7 @@ export function PluginQuestionDockContent({ viewReader, snapshot, chatId, draft,
 				};
 			};
 			if (prepareSubmission) await prepareSubmission(capture, valid);
-			else { await finishDictation(); if (valid()) await send(capture()); }
+			else { await finishDictation(); if (valid() && !attachmentUploadInProgress()) await send(capture()); }
 		} catch { /* Failed transcript delivery must never submit a stale answer. */ }
 		finally { latch.current = false; setSubmitting(false); }
 	}, [controller, send, prepareSubmission]);
@@ -143,7 +146,8 @@ export function PluginQuestionDockContent({ viewReader, snapshot, chatId, draft,
 	const micAvailable = reveal || snapshot.showThinking || (!!registration && leaseRegistration.current === registration && !!lease.current?.speech && available && !failed);
 	useEffect(() => { onMicAvailable(micAvailable); return () => onMicAvailable(false); }, [micAvailable, onMicAvailable]);
 	const unavailable = canonicalReady && (!available || !registration || failed);
-	const canSubmit = canonicalReady && ready && available && !!registration && leaseRegistration.current === registration && leaseKey.current === key && !failed && !!lease.current?.ready && draft.answer.status === "ready" && !submitting;
+	const uploading = useAttachmentUploading();
+	const canSubmit = !uploading && canonicalReady && ready && available && !!registration && leaseRegistration.current === registration && leaseKey.current === key && !failed && !!lease.current?.ready && draft.answer.status === "ready" && !submitting;
 	return <div ref={root} data-testid="plugin-question-dock">
 		{!expanded && <QuestionDockBar toolName="explain" question={snapshot.input.question} toolLabel={snapshot.label} variant={reveal ? "reveal" : "collapsed"} onExpand={() => { void finishDictation().then(onExpand); }} />}
 		<div className={expanded ? "dock-variant" : "invisible h-0 overflow-hidden"}>

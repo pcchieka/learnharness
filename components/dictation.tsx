@@ -233,6 +233,9 @@ export function rmsToMeter(rms: number): number {
  * window, one pending question, one target at a time.
  */
 let questionTarget: ((text: string) => void | Promise<void>) | null = null;
+/** The claim behind questionTarget: changes only when a claim starts or
+ * ends, never when its claimant merely re-registers a new callback. */
+let questionClaim: symbol | null = null;
 let composerTarget: ((text: string) => void) | null = null;
 
 /** File references use the very same default destination as dictation,
@@ -243,6 +246,45 @@ export function appendToPrimaryInput(text: string): boolean {
 	if (!target) return false;
 	target(text);
 	return true;
+}
+
+/** Capture the default destination now, for work that finishes later (an
+ * upload). `append` returns false, without calling, once that destination's
+ * claim has ended; while it lasts, the claim's current callback receives the
+ * text (claimants re-register new callbacks as they render). */
+export function capturePrimaryInput(): { append(text: string): boolean } | null {
+	if (questionTarget) {
+		const claim = questionClaim;
+		return {
+			append(text) {
+				const target = questionTarget;
+				if (!claim || questionClaim !== claim || !target) return false;
+				void target(text);
+				return true;
+			},
+		};
+	}
+	const composer = composerTarget;
+	if (!composer) return null;
+	return {
+		append(text) {
+			if (composerTarget !== composer) return false;
+			composer(text);
+			return true;
+		},
+	};
+}
+
+/** Hold a claim token for as long as `claimed` stays true on this mount. */
+function useQuestionClaim(claimed: boolean) {
+	useEffect(() => {
+		if (!claimed) return;
+		const claim = Symbol("question-claim");
+		questionClaim = claim;
+		return () => {
+			if (questionClaim === claim) questionClaim = null;
+		};
+	}, [claimed]);
 }
 
 /* The CORE finisher registry: the pending question's dock needs finish()
@@ -266,6 +308,7 @@ export function joinDictation(current: string, final: string): string {
  * can't clear another claimant.
  */
 export function usePluginQuestionDictationTarget(append: (text: string) => void | Promise<void>, claimed: boolean) {
+	useQuestionClaim(claimed);
 	useEffect(() => {
 		if (!claimed) return;
 		questionTarget = append;
@@ -280,6 +323,7 @@ export function usePluginQuestionDictationTarget(append: (text: string) => void 
 }
 
 export function useDictationTarget(append: (text: string) => void, claimed: boolean) {
+	useQuestionClaim(claimed);
 	useEffect(() => {
 		if (!claimed) return;
 		questionTarget = append;

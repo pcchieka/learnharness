@@ -130,3 +130,28 @@ test("saving a unique live question preserves its mounted form and selection", a
 		assert.ok(host.querySelector('[role="radio"][aria-checked="true"]'));
 	} finally { await act(async () => root.unmount()); host.remove(); }
 });
+
+test("Submit answer is locked while a browser upload is in flight (button and form submit)", async () => {
+	const { beginAttachmentUpload } = await import("../components/browser-attachments.ts");
+	const host = document.createElement("div"); document.body.append(host);
+	const root = createRoot(host);
+	const pending = pendingQuestionOf([question("q", "upload-q", "Upload question")])!;
+	const submitted: unknown[] = [];
+	let release: (() => void) | undefined;
+	try {
+		await act(async () => root.render(<QuestionDock key={`question:${pending.key}`}
+			toolName="quiz" toolCallId={pending.toolCallId} input={pending.input as QuizToolInput}
+			expanded onExpand={() => {}} onSubmit={answer => { submitted.push(answer); }} dictationClaim={false} />));
+		await act(async () => { host.querySelector<HTMLButtonElement>('[role="radio"]')!.click(); });
+		const button = () => [...host.querySelectorAll<HTMLButtonElement>('button[type="submit"]')].find(b => b.textContent === "Submit answer")!;
+		assert.equal(button().disabled, false);
+		await act(async () => { release = beginAttachmentUpload(); });
+		assert.equal(button().disabled, true, "the button shows the lock");
+		await act(async () => { host.querySelector('form')!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })); });
+		assert.deepEqual(submitted, [], "submit (Enter or click) waits for the upload");
+		await act(async () => { release!(); release = undefined; });
+		assert.equal(button().disabled, false);
+		await act(async () => { host.querySelector('form')!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })); });
+		assert.equal(submitted.length, 1);
+	} finally { release?.(); await act(async () => root.unmount()); host.remove(); }
+});

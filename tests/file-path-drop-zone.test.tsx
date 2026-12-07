@@ -8,14 +8,16 @@ import { useDictationTarget } from "../components/dictation.tsx";
 import { PathInput } from "../components/path-input.tsx";
 import { readPathInput, restorePathSelection } from "../components/path-input-dom.ts";
 import { quoteFilePath } from "../src/core/file-paths.ts";
+import { attachmentUploadInProgress } from "../components/browser-attachments.ts";
 
 let cleanup: (() => Promise<void>) | undefined;
 afterEach(async () => { await cleanup?.(); cleanup = undefined; });
 
 /** No native DataTransfer/Selection in linkedom. These shims exercise React's
  * real bubbling handlers and the editor's logical caret contract, not OS drag. */
-async function fixture({ desktop = true, claimed = true, onContentRoot }: {
+async function fixture({ desktop = true, claimed = true, onContentRoot, fetchStub }: {
 	desktop?: boolean;
+	fetchStub?: (url: string) => Promise<Response>;
 	claimed?: boolean;
 	onContentRoot?: (element: HTMLElement | null) => void;
 } = {}) {
@@ -33,11 +35,15 @@ async function fixture({ desktop = true, claimed = true, onContentRoot }: {
 	const resolved: File[] = [];
 	const backingPaths = new Map<File, string | Error>();
 	const appends: string[] = [];
+	const append = (text: string) => { appends.push(text); };
+	const rebound: string[] = [];
+	let currentAppend = append;
 	let byteReads = 0;
 	let uploads = 0;
 	let submits = 0;
 	let keys = 0;
 	let value = "readthis";
+	let claim = claimed;
 	const bridge = desktop ? { getPathForFile(file: File) {
 		resolved.push(file);
 		const result = backingPaths.get(file);
@@ -48,7 +54,7 @@ async function fixture({ desktop = true, claimed = true, onContentRoot }: {
 	for (const [name, next] of Object.entries({
 		React, window: win, document: doc, Node: win.Node, HTMLElement: win.HTMLElement, Element: win.Element,
 		Event: win.Event, CustomEvent: win.CustomEvent, IS_REACT_ACT_ENVIRONMENT: true,
-		fetch: () => { uploads++; throw new Error("No network expected for file drops"); },
+		fetch: fetchStub ?? (() => { uploads++; throw new Error("No network expected for file drops"); }),
 	})) {
 		previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
 		Object.defineProperty(globalThis, name, { configurable: true, writable: true, value: next });
@@ -57,9 +63,14 @@ async function fixture({ desktop = true, claimed = true, onContentRoot }: {
 	Object.defineProperty(win, "lh", { configurable: true, value: bridge });
 	const { createRoot } = await import("react-dom/client");
 	const root = createRoot(doc.getElementById("root")!);
+	let claimantMounted = true;
+	function Claimant() {
+		useDictationTarget(currentAppend, claim);
+		return null;
+	}
 	function Harness() {
-		useDictationTarget((text) => appends.push(text), claimed);
 		return <>
+			{claimantMounted && <Claimant />}
 			<aside data-testid="sidebar">Sidebar</aside>
 			<FilePathDropZone onContentRoot={onContentRoot}>
 				<form onSubmit={(event) => { event.preventDefault(); submits++; }}>
@@ -90,6 +101,19 @@ async function fixture({ desktop = true, claimed = true, onContentRoot }: {
 		if (path !== undefined) backingPaths.set(result, path);
 		return result;
 	}
+	function entryFile(name: string, source: File, parent = "") {
+		return { isFile: true, isDirectory: false, name, fullPath: `${parent}/${name}`, file: (ok: (f: File) => void) => ok(source) };
+	}
+	function entryDir(name: string, children: unknown[], parent = "") {
+		return { isFile: false, isDirectory: true, name, fullPath: `${parent}/${name}`, createReader() {
+			let done = false;
+			return { readEntries(ok: (e: unknown[]) => void) { const batch = done ? [] : children; done = true; ok(batch); } };
+		} };
+	}
+	function entryTransfer(entries: unknown[]) {
+		const items = entries.map((entry) => ({ kind: "file", getAsFile: () => null, webkitGetAsEntry: () => entry }));
+		return { types: ["Files"], files: Object.assign([] as File[], { item: (_index: number): File | null => null }), items: items as unknown as ReturnType<typeof transfer>["items"], dropEffect: "none" };
+	}
 	function transfer(files: File[], directories: number[] = [], types = ["Files"]) {
 		return {
 			types,
@@ -104,8 +128,14 @@ async function fixture({ desktop = true, claimed = true, onContentRoot }: {
 		return event;
 	}
 	return {
-		doc, editor, appends, resolved, file, transfer, event,
+		doc, editor, appends, resolved, file, transfer, event, entryFile, entryDir, entryTransfer,
 		get value() { return value; },
+		async settle() { await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); }); },
+		async unclaim() { claim = false; await act(async () => { draw(); }); },
+		async unmountClaimant() { claimantMounted = false; await act(async () => { draw(); }); },
+		/** Same claim, new callback identity (an inline arrow re-registering on render). */
+		async rebind() { currentAppend = (text: string) => { rebound.push(text); }; await act(async () => { draw(); }); },
+		rebound,
 		get status() { return doc.querySelector('[role="status"]')?.textContent ?? ""; },
 		focusEditor(offset: number) {
 			editor.focus();
@@ -153,24 +183,153 @@ test("unfocused drop uses the dictation target registry, not the last focused ed
 	f.assertPathOnly();
 });
 
-test("browser drop prevents navigation, explains desktop-only local paths and never infers File.name", async () => {
-	const f = await fixture({ desktop: false });
-	const transfer = f.transfer([f.file("/not/a/backing/path.pdf")]);
+function saved(url: string) {
+	const query = new URL(url, "http://x").searchParams;
+	const name = query.get("name")!;
+	const folder = name.includes("/") ? name.split("/")[0]! : null;
+	return new Response(JSON.stringify({ path: `/data/uploads/d/${name}`, root: folder ? `/data/uploads/d/${folder}` : "/data/uploads/d", readable: true, uploads: "/data/uploads" }), { status: 200 });
+}
+
+test("browser drop uploads files and appends their server paths to the primary input", async () => {
+	const urls: string[] = [];
+	const f = await fixture({ desktop: false, fetchStub: async (url) => { urls.push(url); return saved(url); } });
+	const source = f.file("notes.pdf");
+	const transfer = f.entryTransfer([f.entryFile("notes.pdf", source)]);
 	const enter = await f.event("dragenter", transfer);
 	assert.equal(enter.defaultPrevented, true);
-	assert.match(f.doc.querySelector('[data-testid="file-path-drop-indicator"]')!.textContent!, /desktop app/);
-	const over = await f.event("dragover", transfer);
-	assert.equal(over.defaultPrevented, true);
+	assert.equal(f.doc.querySelector('[data-testid="file-path-drop-indicator"]')!.textContent, "Drop to upload files");
+	assert.equal((await f.event("dragover", transfer)).defaultPrevented, true);
 	assert.equal(transfer.dropEffect, "copy");
 	const drop = await f.event("drop", transfer);
 	assert.equal(drop.defaultPrevented, true);
-	assert.match(f.status, /Local file paths can only be attached in the desktop app/);
-	assert.match(f.status, /paste a full path instead/);
 	assert.equal(f.doc.querySelector('[data-testid="file-path-drop-indicator"]'), null);
-	assert.equal(f.value, "readthis");
-	assert.deepEqual(f.appends, []);
+	await f.settle();
+	assert.equal(urls.length, 1);
+	assert.deepEqual(f.appends, [quoteFilePath("/data/uploads/d/notes.pdf")]);
+	assert.equal(f.status, "");
 	assert.deepEqual(f.resolved, []);
-	f.assertPathOnly();
+});
+
+test("browser drop captures entries before awaiting", async () => {
+	const urls: string[] = [];
+	const f = await fixture({ desktop: false, fetchStub: async (url) => { urls.push(url); return saved(url); } });
+	const transfer = f.entryTransfer([f.entryFile("a.pdf", f.file("a.pdf"))]);
+	const original = transfer.items;
+	// Real browsers empty dataTransfer.items once the handler returns.
+	const handler = (event: Event) => { queueMicrotask(() => { transfer.items = []; }); void original; void event; };
+	f.doc.querySelector("main")!.addEventListener("drop", handler);
+	await f.event("drop", transfer);
+	await f.settle();
+	assert.equal(urls.length, 1);
+	assert.deepEqual(f.appends, [quoteFilePath("/data/uploads/d/a.pdf")]);
+});
+
+test("browser drop of a folder inserts one folder reference, including an empty subfolder request", async () => {
+	const urls: string[] = [];
+	const f = await fixture({ desktop: false, fetchStub: async (url) => { urls.push(url); return saved(url); } });
+	const folder = f.entryDir("course", [f.entryFile("a.pdf", f.file("a.pdf"), "/course"), f.entryDir("empty", [], "/course")]);
+	await f.event("drop", f.entryTransfer([folder]));
+	await f.settle();
+	assert.ok(urls.some((url) => url.includes("directory=1")), "the empty subfolder is requested");
+	assert.deepEqual(f.appends, ["`/data/uploads/d/course/`"]);
+});
+
+test("browser drop whose target chat closed before finishing shows the closed-draft notice", async () => {
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => { release = resolve; });
+	const f = await fixture({ desktop: false, fetchStub: async (url) => { await gate; return saved(url); } });
+	await f.event("drop", f.entryTransfer([f.entryFile("a.pdf", f.file("a.pdf"))]));
+	await f.settle();
+	await f.unclaim();
+	release();
+	await f.settle();
+	assert.deepEqual(f.appends, []);
+	assert.match(f.status, /Upload finished, but the draft it was for is closed\./);
+});
+
+test("browser drop whose claim re-registers mid-upload inserts through the current callback", async () => {
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => { release = resolve; });
+	const f = await fixture({ desktop: false, fetchStub: async (url) => { await gate; return saved(url); } });
+	await f.event("drop", f.entryTransfer([f.entryFile("a.pdf", f.file("a.pdf"))]));
+	await f.settle();
+	await f.rebind();
+	release();
+	await f.settle();
+	assert.deepEqual(f.appends, []);
+	assert.deepEqual(f.rebound, [quoteFilePath("/data/uploads/d/a.pdf")]);
+	assert.equal(f.status, "");
+});
+
+test("browser drop whose claimant unmounted mid-upload reports the draft closed", async () => {
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => { release = resolve; });
+	const f = await fixture({ desktop: false, fetchStub: async (url) => { await gate; return saved(url); } });
+	await f.event("drop", f.entryTransfer([f.entryFile("a.pdf", f.file("a.pdf"))]));
+	await f.settle();
+	await f.unmountClaimant();
+	release();
+	await f.settle();
+	assert.deepEqual(f.appends, []);
+	assert.match(f.status, /Upload finished, but the draft it was for is closed\./);
+});
+
+test("browser drop holds the send lock and says so while a dropped folder is still being read", async () => {
+	let open!: () => void;
+	const scanned = new Promise<void>((resolve) => { open = resolve; });
+	const f = await fixture({ desktop: false, fetchStub: async (url) => saved(url) });
+	const child = f.entryFile("a.pdf", f.file("a.pdf"), "/course");
+	let reads = 0;
+	const slow = { isFile: false, isDirectory: true, name: "course", fullPath: "/course", createReader: () => ({
+		readEntries(ok: (e: unknown[]) => void) { const batch = reads++ === 0 ? [child] : []; void scanned.then(() => ok(batch)); },
+	}) };
+	await f.event("drop", f.entryTransfer([slow]));
+	await f.settle();
+	assert.equal(attachmentUploadInProgress(), true, "Send stays locked during the folder scan");
+	assert.equal(f.status, "Preparing upload…");
+	await f.event("drop", f.entryTransfer([f.entryFile("b.pdf", f.file("b.pdf"))]));
+	assert.equal(f.status, "Wait for the current upload to finish.");
+	open();
+	await f.settle();
+	assert.equal(attachmentUploadInProgress(), false);
+	assert.deepEqual(f.appends, ["`/data/uploads/d/course/`"]);
+});
+
+test("browser drop whose entries can't be read synchronously shows the failure notice, not an unhandled rejection", async () => {
+	const rejections: unknown[] = [];
+	const onRejection = (reason: unknown) => { rejections.push(reason); };
+	process.on("unhandledRejection", onRejection);
+	try {
+		const f = await fixture({ desktop: false, fetchStub: async (url) => saved(url) });
+		const transfer = f.entryTransfer([]);
+		transfer.items = [{ kind: "file", getAsFile: () => null, webkitGetAsEntry: () => { throw new Error("entry gone"); } }] as unknown as typeof transfer.items;
+		await f.event("drop", transfer);
+		await f.settle();
+		assert.equal(f.status, "The upload failed. Try again.");
+		assert.equal(attachmentUploadInProgress(), false);
+		assert.deepEqual(f.appends, []);
+		assert.deepEqual(rejections, []);
+	} finally {
+		process.off("unhandledRejection", onRejection);
+	}
+});
+
+test("browser drop with no chat open uploads nothing", async () => {
+	let calls = 0;
+	const f = await fixture({ desktop: false, claimed: false, fetchStub: async (url) => { calls++; return saved(url); } });
+	await f.event("drop", f.entryTransfer([f.entryFile("a.pdf", f.file("a.pdf"))]));
+	await f.settle();
+	assert.equal(calls, 0);
+	assert.match(f.status, /Open a chat to attach file paths\./);
+});
+
+test("browser drop shows a failure notice when walking the folder fails", async () => {
+	const f = await fixture({ desktop: false, fetchStub: async (url) => saved(url) });
+	const broken = { isFile: false, isDirectory: true, name: "x", fullPath: "/x", createReader: () => ({ readEntries: (_ok: unknown, err: (e: Error) => void) => err(new Error("denied")) }) };
+	await f.event("drop", f.entryTransfer([broken]));
+	await f.settle();
+	assert.match(f.status, /The upload failed\. Try again\./);
+	assert.deepEqual(f.appends, []);
 });
 
 test("mixed files and directories retain one original path each in drop order; invalid paths are skipped", async () => {
@@ -237,8 +396,8 @@ test("non-file drags stay native; sidebar file drops prevent navigation without 
 });
 
 test("nested enter/leave depth keeps the drop overlay until the zone is left; notice is dismissible", async () => {
-	const f = await fixture({ desktop: false });
-	const transfer = f.transfer([f.file("notes.pdf")]);
+	const f = await fixture({ desktop: false, fetchStub: async () => new Response("{}", { status: 500 }) });
+	const transfer = f.entryTransfer([f.entryFile("notes.pdf", f.file("notes.pdf"))]);
 	await f.event("dragenter", transfer);
 	await f.event("dragenter", transfer);
 	await f.event("dragleave", transfer);
@@ -246,6 +405,7 @@ test("nested enter/leave depth keeps the drop overlay until the zone is left; no
 	await f.event("dragleave", transfer);
 	assert.equal(f.doc.querySelector('[data-testid="file-path-drop-indicator"]'), null);
 	await f.event("drop", transfer);
+	await f.settle();
 	assert.notEqual(f.status, "");
 	await act(async () => { f.doc.querySelector<HTMLElement>('[aria-label="Dismiss attachment notice"]')!.click(); });
 	assert.equal(f.status, "");
